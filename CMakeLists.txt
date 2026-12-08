@@ -67,6 +67,8 @@ add_library(${TARGET} SHARED
 	src/AddInNative.def
 	src/AddInNative.h
 	src/AddInNative.rc
+	src/ActionRecorder.cpp
+	src/ActionRecorder.h
 	src/BaseHelper.h
 	src/ClickEffect.cpp
 	src/ClickEffect.h 	

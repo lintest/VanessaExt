@@ -8,6 +8,7 @@
 
 #ifdef _WINDOWS
 class WinUIAuto;
+class ActionRecorder;
 #endif//_WINDOWS
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -21,9 +22,11 @@ private:
 	std::string GetElements(const VH& id, int64_t level);
 	int64_t GetScaleFactor(int64_t window);
 	std::unique_ptr<WinUIAuto> m_automation;
+	std::unique_ptr<ActionRecorder> m_recorder;
 public:
 	void OnProcessFinished(DWORD ProcessId, DWORD ExitCode);
 	WinUIAuto& getUIAuto();
+	ActionRecorder& getActionRecorder();
 #else//_WINDOWS
 private:
 	int64_t GetScaleFactor(int64_t window);

@@ -2,6 +2,7 @@
 
 #ifdef _WINDOWS
 #include "WinUIAuto.h"
+#include "ActionRecorder.h"
 #else //_WINDOWS
 #include <unistd.h>
 #include <stdlib.h>
@@ -82,6 +83,29 @@ WindowsControl::WindowsControl() {
 	AddProperty(u"MouseEventMonitoring", u"МониторингСобытийМыши",
 		[&](VH var) { var = EventMonitor::getStatus(); },
 		[&](VH var) { EventMonitor::Hook(bool(var) ? this : nullptr); }
+	);
+	AddProperty(u"ActionRecording", u"ЗаписьДействийВыполняется",
+		[&](VH var) { var = getActionRecorder().IsRecording(); }
+	);
+	AddFunction(u"StartActionRecording", u"НачатьЗаписьДействийUIAutomation",
+		[&](VH pid, VH exclude, VH excludeId) {
+			this->result = getActionRecorder().Start(
+				(DWORD)(int64_t)pid,
+				(HWND)(intptr_t)(int64_t)exclude,
+				(std::string)excludeId);
+		}, { {0, (int64_t)0}, {1, (int64_t)0}, {2, u""} }
+	);
+	AddFunction(u"StopActionRecording", u"ОстановитьЗаписьДействийUIAutomation",
+		[&]() { this->result = getActionRecorder().Stop(); }
+	);
+	AddFunction(u"GetRecordedActions", u"ПолучитьЗаписанныеДействияUIAutomation",
+		[&]() { this->result = getActionRecorder().GetActions(); }
+	);
+	AddFunction(u"GetRecordedActionCount", u"ПолучитьКоличествоЗаписанныхДействийUIAutomation",
+		[&]() { this->result = getActionRecorder().GetActionCount(); }
+	);
+	AddProcedure(u"ClearRecordedActions", u"ОчиститьЗаписанныеДействияUIAutomation",
+		[&]() { getActionRecorder().Clear(); }
 	);
 #endif
 
@@ -417,6 +441,7 @@ WindowsControl::~WindowsControl()
 #endif//USE_BOOST
 	KeyboardHook::Hook(nullptr);
 #ifdef _WINDOWS
+	m_recorder.reset();
 	if (hProcessMonitor)
 		DestroyWindow(hProcessMonitor);
 	ClickEffect::Unhook();
@@ -433,6 +458,9 @@ void WindowsControl::ReleaseProcessUtils()
 
 void WindowsControl::OnDone()
 {
+#ifdef _WINDOWS
+	m_recorder.reset();
+#endif//_WINDOWS
 	ReleaseProcessUtils();
 }
 
@@ -581,6 +609,14 @@ WinUIAuto& WindowsControl::getUIAuto()
 		m_automation.reset(new WinUIAuto());
 
 	return *m_automation.get();
+}
+
+ActionRecorder& WindowsControl::getActionRecorder()
+{
+	if (!m_recorder)
+		m_recorder.reset(new ActionRecorder());
+
+	return *m_recorder.get();
 }
 
 #else//_WINDOWS
