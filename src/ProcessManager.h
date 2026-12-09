@@ -14,6 +14,13 @@ public:
 	static std::wstring GetProcessInfo(int64_t pid);
 	static std::wstring StartProcess(const std::wstring& command,
 	                                 const std::wstring& windowMode);
+#ifdef _WINDOWS
+	static std::wstring StartProcessOnIsolatedDesktop(const std::wstring& command,
+	                                                  const std::wstring& windowMode,
+	                                                  const std::wstring& name);
+	static std::wstring GetIsolatedSession(int64_t pid);
+	static std::wstring GetIsolatedDesktopList();
+#endif
 	static std::wstring StopProcess(int64_t pid,
 	                                const std::wstring& startTime,
 	                                bool force);

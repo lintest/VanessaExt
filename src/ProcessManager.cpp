@@ -30,6 +30,9 @@ static void AddProcessStartTime(JSON& json, int64_t pid)
 #include <shellapi.h>
 #include <wbemidl.h>
 
+#include "IsolatedDesktop.h"
+#include "WindowsManager.h"
+
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "wbemuuid.lib")
@@ -274,35 +277,14 @@ std::wstring ProcessManager::FindTestClient(int64_t port)
 	JSON json = ProcessEnumerator(query.c_str()).json();
 	if (!json.is_array() || json.empty()) return {};
 
-	using EnumParam = std::pair<DWORD, HWND>;
-	EnumParam params{ (DWORD)json[0]["ProcessId"], 0 };
-	BOOL bResult = ::EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL
-		{
-			auto pParams = (EnumParam*)lParam;
-			wchar_t buffer[256];
-			DWORD pid;
-			if (IsWindowVisible(hWnd)
-				&& ::GetWindowThreadProcessId(hWnd, &pid)
-				&& pid == pParams->first
-				&& ::GetClassName(hWnd, buffer, 256)
-				&& (wcscmp(L"V8TopLevelFrameSDI", buffer) == 0 
-					|| (wcscmp(L"V8TopLevelFrame", buffer) == 0)
-					|| (GetWindowTextLength(hWnd) && wcsncmp(buffer, L"V8Window", 8) == 0))
-				) {
-				// Stop enumerating
-				SetLastError(-1);
-				pParams->second = hWnd;
-				return FALSE;
-			}
-			// Continue enumerating
-			return TRUE;
-		}, (LPARAM)&params);
+	nlohmann::json j = json[0];
+	const int64_t foundPid = j["ProcessId"].get<int64_t>();
+	AddProcessStartTime(j, foundPid);
 
-	HWND hWnd = params.second;
-	if (!bResult && GetLastError() == -1 && hWnd) {
-		nlohmann::json j = json[0];
-		const int64_t foundPid = j["ProcessId"].get<int64_t>();
-		AddProcessStartTime(j, foundPid);
+	// Окно ищем на desktop процесса: для изолированного клиента EnumWindows
+	// его не увидит.
+	const HWND hWnd = reinterpret_cast<HWND>(WindowsManager::GetTopProcessWindow(foundPid));
+	if (hWnd) {
 		j["Window"] = (uint64_t)hWnd;
 		const int length = GetWindowTextLength(hWnd);
 		if (length != 0) {
@@ -311,9 +293,17 @@ std::wstring ProcessManager::FindTestClient(int64_t port)
 			::GetWindowText(hWnd, &text[0], length + 1);
 			j["Title"] = WC2MB(text);
 		}
-		return MB2WC(j.dump());
 	}
-	return {};
+
+	std::wstring desktopName;
+	if (IsolatedDesktop::GetDesktopName(foundPid, desktopName)) {
+		j["Isolated"] = true;
+		j["DesktopName"] = WC2MB(desktopName);
+	}
+
+	// Процесс может быть найден до появления окна. Возвращаем его данные,
+	// чтобы повторное подключение получило PID/StartTime.
+	return MB2WC(j.dump());
 }
 
 void ProcessManager::Sleep(int64_t interval)
@@ -723,9 +713,33 @@ std::wstring ProcessManager::StartProcess(const std::wstring& command,
 	return MB2WC(ProcessUtils::StartProcess(command, windowMode));
 }
 
+#ifdef _WINDOWS
+std::wstring ProcessManager::StartProcessOnIsolatedDesktop(
+	const std::wstring& command, const std::wstring& windowMode,
+	const std::wstring& name)
+{
+	return MB2WC(IsolatedDesktop::StartProcess(command, windowMode, name));
+}
+
+std::wstring ProcessManager::GetIsolatedSession(int64_t pid)
+{
+	return MB2WC(IsolatedDesktop::GetSession(pid));
+}
+
+std::wstring ProcessManager::GetIsolatedDesktopList()
+{
+	return MB2WC(IsolatedDesktop::GetList());
+}
+#endif
+
 std::wstring ProcessManager::StopProcess(int64_t pid,
 	const std::wstring& startTime, bool force)
 {
+#ifdef _WINDOWS
+	if (IsolatedDesktop::IsIsolated(pid)) {
+		return MB2WC(IsolatedDesktop::StopProcess(pid, startTime, force));
+	}
+#endif
 	return MB2WC(ProcessUtils::StopProcess(pid, startTime, force));
 }
 

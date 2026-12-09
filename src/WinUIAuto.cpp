@@ -304,6 +304,8 @@ UICacheRequest::UICacheRequest(WinUIAuto& owner)
 	cache->AddProperty(UIA_RuntimeIdPropertyId);
 	cache->AddProperty(UIA_BoundingRectanglePropertyId);
 	cache->AddProperty(UIA_ProcessIdPropertyId);
+	cache->AddProperty(UIA_NativeWindowHandlePropertyId);
+	cache->AddProperty(UIA_ClassNamePropertyId);
 	cache->AddProperty(UIA_ControlTypePropertyId);
 	cache->AddProperty(UIA_HasKeyboardFocusPropertyId);
 	cache->AddProperty(UIA_LocalizedControlTypePropertyId);
@@ -312,6 +314,9 @@ UICacheRequest::UICacheRequest(WinUIAuto& owner)
 	cache->AddProperty(UIA_HelpTextPropertyId);
 	cache->AddProperty(UIA_ClickablePointPropertyId);
 	cache->AddProperty(UIA_ValueValuePropertyId);
+	cache->AddProperty(UIA_IsPasswordPropertyId);
+	cache->AddProperty(UIA_IsValuePatternAvailablePropertyId);
+	cache->AddProperty(UIA_ValueIsReadOnlyPropertyId);
 	cache->put_TreeScope(TreeScope_Subtree);
 }
 
@@ -336,6 +341,24 @@ bool WinUIAuto::isWindow(IUIAutomationElement* element, JSON& json)
 
 #define SET_JSON(key, method) { UIString name; if (SUCCEEDED(element->method(&name))) json[key] = WC2MB(name); }
 
+static std::string runtimeIdString(IUIAutomationElement* element)
+{
+	std::stringstream ss;
+	std::unique_ptr<SAFEARRAY, SafeArrayDeleter> id;
+	if (SUCCEEDED(element->GetRuntimeId(UI(id)))) {
+		void* pVoid = 0;
+		::SafeArrayAccessData(id.get(), &pVoid);
+		const long* pLongs = reinterpret_cast<long*>(pVoid);
+		for (ULONG i = 0; i < id->rgsabound[0].cElements; ++i) {
+			const long val = pLongs[i];
+			if (i) ss << ".";
+			ss << std::hex << val;
+		}
+		::SafeArrayUnaccessData(id.get());
+	}
+	return ss.str();
+}
+
 JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64_t level)
 {
 	if (element == nullptr) return {};
@@ -356,20 +379,36 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 		json["Focus"] = (bool)focus;
 	}
 
-	std::stringstream ss;
-	std::unique_ptr<SAFEARRAY, SafeArrayDeleter> id;
-	if (SUCCEEDED(element->GetRuntimeId(UI(id)))) {
-		void* pVoid = 0;
-		::SafeArrayAccessData(id.get(), &pVoid);
-		const long* pLongs = reinterpret_cast<long*>(pVoid);
-		for (ULONG i = 0; i < id->rgsabound[0].cElements; ++i) {
-			const long val = pLongs[i];
-			if (i) ss << ".";
-			ss << std::hex << val;
-		}
-		::SafeArrayUnaccessData(id.get());
+	int processId = 0;
+	if (SUCCEEDED(element->get_CachedProcessId(&processId))) {
+		json["ProcessId"] = (int64_t)processId;
 	}
-	json["Id"] = ss.str();
+
+	UIA_HWND nativeWindowHandle = 0;
+	if (SUCCEEDED(element->get_CachedNativeWindowHandle(&nativeWindowHandle))) {
+		json["NativeWindowHandle"] = (int64_t)(intptr_t)nativeWindowHandle;
+	}
+
+	SET_JSON("ClassName", get_CachedClassName);
+
+	BOOL flag = FALSE;
+	if (SUCCEEDED(element->get_CachedIsPassword(&flag))) {
+		json["IsPassword"] = (bool)flag;
+	}
+
+	CComVariant patternAvailable;
+	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_IsValuePatternAvailablePropertyId, &patternAvailable))
+		&& patternAvailable.vt == VT_BOOL) {
+		json["IsValuePatternAvailable"] = patternAvailable.boolVal != VARIANT_FALSE;
+	}
+
+	CComVariant valueReadOnly;
+	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId, &valueReadOnly))
+		&& valueReadOnly.vt == VT_BOOL) {
+		json["ValueIsReadOnly"] = valueReadOnly.boolVal != VARIANT_FALSE;
+	}
+
+	json["Id"] = runtimeIdString(element);
 
 	RECT rect;
 	if (SUCCEEDED(element->get_CurrentBoundingRectangle(&rect))) {
@@ -405,12 +444,16 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 	}
 	else if (level < 0) {
 		if (!isWindow(element, json)) {
+			JSON ancestors = JSON::array();
 			UIAutoUniquePtr<IUIAutomationElement> parent;
 			walker->GetParentElement(element, UI(parent));
 			while (parent) {
+				std::string parentId = runtimeIdString(parent.get());
+				if (!parentId.empty()) ancestors.push_back(parentId);
 				if (isWindow(parent.get(), json)) break;
 				walker->GetParentElement(parent.get(), UI(parent));
 			}
+			if (!ancestors.empty()) json["AncestorIds"] = ancestors;
 		}
 	}
 

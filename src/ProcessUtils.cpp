@@ -64,6 +64,7 @@ constexpr int kErrorAccessDenied = 5;
 constexpr int kErrorInternal = 7;
 constexpr int kErrorStartTime = 8;
 constexpr int kErrorImmediateExit = 9;
+constexpr int kErrorJobAssign = 12;
 
 enum class WindowMode {
 	Normal,
@@ -812,6 +813,146 @@ std::string ProcessUtils::StartProcess(const std::wstring& command,
 	}
 
 	return StartJsonSuccess(pid, startTime, startTimeUtc, 0);
+}
+
+bool ProcessUtils::StartProcessOnDesktop(const std::wstring& command,
+	const std::wstring& windowMode,
+	const std::wstring& desktopName,
+	void* jobHandle,
+	ProcessStartResult& result)
+{
+	CallGuard callGuard;
+	result = ProcessStartResult();
+
+	WindowMode mode;
+	if (!ParseWindowMode(windowMode, mode)) {
+		result.errorCode = kErrorArgument;
+		result.error = "Unknown window mode";
+		return false;
+	}
+	if (Trim(WideToUtf8(command)).empty()) {
+		result.errorCode = kErrorArgument;
+		result.error = "Empty command";
+		return false;
+	}
+	if (desktopName.empty()) {
+		result.errorCode = kErrorArgument;
+		result.error = "Empty desktop name";
+		return false;
+	}
+
+	HANDLE job = static_cast<HANDLE>(jobHandle);
+
+	std::vector<wchar_t> commandLine(command.begin(), command.end());
+	commandLine.push_back(L'\0');
+
+	STARTUPINFOW startup = {};
+	startup.cb = sizeof(startup);
+	startup.lpDesktop = const_cast<LPWSTR>(desktopName.c_str());
+	if (mode != WindowMode::Normal) {
+		startup.dwFlags = STARTF_USESHOWWINDOW;
+		switch (mode) {
+		case WindowMode::Maximized:
+			startup.wShowWindow = SW_SHOWMAXIMIZED;
+			break;
+		case WindowMode::Hidden:
+			startup.wShowWindow = SW_HIDE;
+			break;
+		default:
+			startup.wShowWindow = SW_SHOWNORMAL;
+			break;
+		}
+	}
+
+	DWORD creationFlags = CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP;
+	if (mode == WindowMode::Hidden) creationFlags |= CREATE_NO_WINDOW;
+
+	PROCESS_INFORMATION process = {};
+	if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+		creationFlags, nullptr, nullptr, &startup, &process)) {
+		result.errorCode = kErrorStart;
+		result.error = "CreateProcessW failed: " + LastErrorText();
+		return false;
+	}
+
+	const DWORD pid = process.dwProcessId;
+	result.pid = pid;
+
+	if (job && !AssignProcessToJobObject(job, process.hProcess)) {
+		const DWORD error = GetLastError();
+		::TerminateProcess(process.hProcess, 1);
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+		result.errorCode = kErrorJobAssign;
+		result.error = "AssignProcessToJobObject failed: " + LastErrorText(error);
+		return false;
+	}
+
+	std::string startTime;
+	std::string startTimeUtc;
+	if (!ReadStartTime(process.hProcess, startTime, startTimeUtc)) {
+		const std::string error = "GetProcessTimes failed: " + LastErrorText();
+		::TerminateProcess(process.hProcess, 1);
+		CloseHandle(process.hThread);
+		CloseHandle(process.hProcess);
+		result.errorCode = kErrorStartTime;
+		result.error = error;
+		return false;
+	}
+	result.startTime = startTime;
+	result.startTimeUtc = startTimeUtc;
+
+	{
+		std::lock_guard<std::mutex> lock(g_mutex);
+		ReplaceEntry(pid, process.hProcess, startTime);
+	}
+
+	if (ResumeThread(process.hThread) == static_cast<DWORD>(-1)) {
+		const std::string error = "ResumeThread failed: " + LastErrorText();
+		::TerminateProcess(process.hProcess, 1);
+		CloseHandle(process.hThread);
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			auto it = g_entries.find(pid);
+			if (it != g_entries.end()) {
+				CloseEntry(it->second);
+				g_entries.erase(it);
+			}
+		}
+		result.errorCode = kErrorInternal;
+		result.error = error;
+		return false;
+	}
+	CloseHandle(process.hThread);
+
+	const DWORD waitResult = WaitForSingleObject(process.hProcess, 200);
+	if (waitResult == WAIT_FAILED) {
+		result.errorCode = kErrorInternal;
+		result.error = "WaitForSingleObject failed: " + LastErrorText();
+		return false;
+	}
+	if (waitResult == WAIT_OBJECT_0) {
+		DWORD exitCode = 0;
+		const bool hasExitCode = GetExitCodeProcess(process.hProcess, &exitCode) != FALSE;
+		{
+			std::lock_guard<std::mutex> lock(g_mutex);
+			auto it = g_entries.find(pid);
+			if (it != g_entries.end()) {
+				it->second.exited = true;
+				it->second.hasExitCode = hasExitCode;
+				it->second.exitCode = exitCode;
+			}
+		}
+		result.errorCode = kErrorImmediateExit;
+		result.error = "Process exited immediately after start";
+		result.immediateExit = true;
+		result.hasExitCode = hasExitCode;
+		result.exitCode = exitCode;
+		return false;
+	}
+
+	result.errorCode = kErrorOk;
+	return true;
 }
 
 std::string ProcessUtils::GetProcessState(int64_t pid, const std::wstring& startTime)

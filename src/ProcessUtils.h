@@ -3,6 +3,18 @@
 #include <cstdint>
 #include <string>
 
+// Результат запуска процесса без JSON-обёртки.
+struct ProcessStartResult {
+	int errorCode = 0;
+	std::string error;
+	int64_t pid = 0;
+	std::string startTime;
+	std::string startTimeUtc;
+	bool immediateExit = false;
+	bool hasExitCode = false;
+	int exitCode = 0;
+};
+
 // Кроссплатформенный запуск и сопровождение процессов по паре PID + StartTime.
 // StartProcess/StopProcess/GetProcessState возвращают JSON в UTF-8; конвертацию
 // в std::wstring выполняет ProcessManager на границе компоненты.
@@ -12,6 +24,16 @@ class ProcessUtils
 public:
 	static std::string StartProcess(const std::wstring& command,
 	                                const std::wstring& windowMode);
+#ifdef _WINDOWS
+	// Запускает процесс на указанном desktop. jobHandle — job object владельца
+	// сессии; процесс создаётся приостановленным, назначается job и только
+	// затем возобновляется.
+	static bool StartProcessOnDesktop(const std::wstring& command,
+	                                  const std::wstring& windowMode,
+	                                  const std::wstring& desktopName,
+	                                  void* jobHandle,
+	                                  ProcessStartResult& result);
+#endif
 	static std::string StopProcess(int64_t pid,
 	                               const std::wstring& startTime,
 	                               bool force);

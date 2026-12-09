@@ -2,6 +2,8 @@
 
 #ifdef _WINDOWS
 #include "WinUIAuto.h"
+#include "ActionRecorder.h"
+#include "IsolatedDesktop.h"
 #else //_WINDOWS
 #include <unistd.h>
 #include <stdlib.h>
@@ -33,6 +35,9 @@ std::vector<std::u16string> WindowsControl::names = {
 };
 
 WindowsControl::WindowsControl() {
+#ifdef _WINDOWS
+	IsolatedDesktop::AddRef();
+#endif
 
 	AddProperty(u"ClipboardText", u"ТекстБуфераОбмена",
 		[&](VH var) { var = ClipboardManager().GetText(); },
@@ -83,6 +88,29 @@ WindowsControl::WindowsControl() {
 		[&](VH var) { var = EventMonitor::getStatus(); },
 		[&](VH var) { EventMonitor::Hook(bool(var) ? this : nullptr); }
 	);
+	AddProperty(u"ActionRecording", u"ЗаписьДействийВыполняется",
+		[&](VH var) { var = getActionRecorder().IsRecording(); }
+	);
+	AddFunction(u"StartActionRecording", u"НачатьЗаписьДействийUIAutomation",
+		[&](VH pid, VH exclude, VH excludeId) {
+			this->result = getActionRecorder().Start(
+				(DWORD)(int64_t)pid,
+				(HWND)(intptr_t)(int64_t)exclude,
+				(std::string)excludeId);
+		}, { {0, (int64_t)0}, {1, (int64_t)0}, {2, u""} }
+	);
+	AddFunction(u"StopActionRecording", u"ОстановитьЗаписьДействийUIAutomation",
+		[&]() { this->result = getActionRecorder().Stop(); }
+	);
+	AddFunction(u"GetRecordedActions", u"ПолучитьЗаписанныеДействияUIAutomation",
+		[&]() { this->result = getActionRecorder().GetActions(); }
+	);
+	AddFunction(u"GetRecordedActionCount", u"ПолучитьКоличествоЗаписанныхДействийUIAutomation",
+		[&]() { this->result = getActionRecorder().GetActionCount(); }
+	);
+	AddProcedure(u"ClearRecordedActions", u"ОчиститьЗаписанныеДействияUIAutomation",
+		[&]() { getActionRecorder().Clear(); }
+	);
 #endif
 
 	AddFunction(u"FindTestClient", u"НайтиКлиентТестирования",
@@ -98,6 +126,19 @@ WindowsControl::WindowsControl() {
 		[&](VH cmd, VH mode) { this->result = ProcessManager::StartProcess(cmd, mode); },
 		{ {1, u"Normal"} }
 	);
+#ifdef _WINDOWS
+	AddFunction(u"StartProcessOnIsolatedDesktop", u"ЗапуститьПроцессВИзолированномРабочемСтоле",
+		[&](VH cmd, VH mode, VH name) {
+			this->result = ProcessManager::StartProcessOnIsolatedDesktop(cmd, mode, name);
+		}, { {1, u"Normal"}, {2, u""} }
+	);
+	AddFunction(u"GetIsolatedSession", u"ПолучитьИзолированныйСеанс",
+		[&](VH pid) { this->result = ProcessManager::GetIsolatedSession(pid); }
+	);
+	AddFunction(u"GetIsolatedDesktopList", u"ПолучитьСписокИзолированныхРабочихСтолов",
+		[&]() { this->result = ProcessManager::GetIsolatedDesktopList(); }
+	);
+#endif
 	AddFunction(u"TerminateProcess", u"ЗавершитьПроцесс",
 		[&](VH pid, VH startTime, VH force) {
 			this->result = ProcessManager::StopProcess(pid, startTime, force);
@@ -411,12 +452,16 @@ WindowsControl::WindowsControl() {
 
 WindowsControl::~WindowsControl()
 {
+#ifdef _WINDOWS
+	IsolatedDesktop::Release();
+#endif
 	ReleaseProcessUtils();
 #ifdef USE_BOOST
 	CloseWebSocket();
 #endif//USE_BOOST
 	KeyboardHook::Hook(nullptr);
 #ifdef _WINDOWS
+	m_recorder.reset();
 	if (hProcessMonitor)
 		DestroyWindow(hProcessMonitor);
 	ClickEffect::Unhook();
@@ -433,6 +478,9 @@ void WindowsControl::ReleaseProcessUtils()
 
 void WindowsControl::OnDone()
 {
+#ifdef _WINDOWS
+	m_recorder.reset();
+#endif//_WINDOWS
 	ReleaseProcessUtils();
 }
 
@@ -581,6 +629,14 @@ WinUIAuto& WindowsControl::getUIAuto()
 		m_automation.reset(new WinUIAuto());
 
 	return *m_automation.get();
+}
+
+ActionRecorder& WindowsControl::getActionRecorder()
+{
+	if (!m_recorder)
+		m_recorder.reset(new ActionRecorder());
+
+	return *m_recorder.get();
 }
 
 #else//_WINDOWS
