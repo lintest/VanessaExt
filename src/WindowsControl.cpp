@@ -3,6 +3,7 @@
 #ifdef _WINDOWS
 #include "WinUIAuto.h"
 #include "ActionRecorder.h"
+#include "IsolatedDesktop.h"
 #else //_WINDOWS
 #include <unistd.h>
 #include <stdlib.h>
@@ -34,6 +35,9 @@ std::vector<std::u16string> WindowsControl::names = {
 };
 
 WindowsControl::WindowsControl() {
+#ifdef _WINDOWS
+	IsolatedDesktop::AddRef();
+#endif
 
 	AddProperty(u"ClipboardText", u"ТекстБуфераОбмена",
 		[&](VH var) { var = ClipboardManager().GetText(); },
@@ -122,6 +126,19 @@ WindowsControl::WindowsControl() {
 		[&](VH cmd, VH mode) { this->result = ProcessManager::StartProcess(cmd, mode); },
 		{ {1, u"Normal"} }
 	);
+#ifdef _WINDOWS
+	AddFunction(u"StartProcessOnIsolatedDesktop", u"ЗапуститьПроцессВИзолированномРабочемСтоле",
+		[&](VH cmd, VH mode, VH name) {
+			this->result = ProcessManager::StartProcessOnIsolatedDesktop(cmd, mode, name);
+		}, { {1, u"Normal"}, {2, u""} }
+	);
+	AddFunction(u"GetIsolatedSession", u"ПолучитьИзолированныйСеанс",
+		[&](VH pid) { this->result = ProcessManager::GetIsolatedSession(pid); }
+	);
+	AddFunction(u"GetIsolatedDesktopList", u"ПолучитьСписокИзолированныхРабочихСтолов",
+		[&]() { this->result = ProcessManager::GetIsolatedDesktopList(); }
+	);
+#endif
 	AddFunction(u"TerminateProcess", u"ЗавершитьПроцесс",
 		[&](VH pid, VH startTime, VH force) {
 			this->result = ProcessManager::StopProcess(pid, startTime, force);
@@ -435,6 +452,9 @@ WindowsControl::WindowsControl() {
 
 WindowsControl::~WindowsControl()
 {
+#ifdef _WINDOWS
+	IsolatedDesktop::Release();
+#endif
 	ReleaseProcessUtils();
 #ifdef USE_BOOST
 	CloseWebSocket();

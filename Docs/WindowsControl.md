@@ -45,6 +45,9 @@
 - <a href="#OutputToConsole">ВывестиВКонсоль (OutputToConsole)</a>
 - <a href="#CreateProcess">СоздатьПроцесс (CreateProcess)</a>
 - <a href="#StartProcess">ЗапуститьПроцесс (StartProcess)</a>
+- <a href="#StartProcessOnIsolatedDesktop">ЗапуститьПроцессВИзолированномРабочемСтоле (StartProcessOnIsolatedDesktop)</a>
+- <a href="#GetIsolatedSession">ПолучитьИзолированныйСеанс (GetIsolatedSession)</a>
+- <a href="#GetIsolatedDesktopList">ПолучитьСписокИзолированныхРабочихСтолов (GetIsolatedDesktopList)</a>
 - <a href="#TerminateProcess">ЗавершитьПроцесс (TerminateProcess)</a>
 - <a href="#GetProcessState">ПроцессСуществует (GetProcessState)</a>
 - <a href="#Sleep">Пауза (Sleep)</a>
@@ -208,6 +211,8 @@
 	- StartTimeUTC - время старта в UTC в формате ISO 8601 (Строка)
 	- Window - дескриптор основного окна (Число)
 	- Title - заголовок основного окна (Строка)
+	- Isolated - процесс запущен на изолированном рабочем столе (Булево, если поле есть)
+	- DesktopName - имя изолированного рабочего стола (Строка, если поле есть)
 
 ```bsl
 ТекстJSON = ВнешняяКомпонента.НайтиКлиентТестирования(ПортПодключения);
@@ -389,6 +394,40 @@ PID = ВнешняяКомпонента.СоздатьПроцесс(Коман
 	Сообщить("Не удалось запустить процесс: " + Результат.error);
 КонецЕсли;
 ```
+
+### <a name="StartProcessOnIsolatedDesktop">ЗапуститьПроцессВИзолированномРабочемСтоле(Команда, РежимОкна, ИмяСтола) / StartProcessOnIsolatedDesktop</a>
+Запускает процесс на отдельном скрытом рабочем столе Windows. Подробное
+описание, жизненный цикл и ограничения — в
+<a href="IsolatedDesktop.md">IsolatedDesktop.md</a>.
+
+Параметры функции:
+- **Команда** (обязательный), Тип: Строка
+- **РежимОкна** (необязательный), Тип: Строка — `"Normal"`, `"Maximized"` или `"Hidden"`
+- **ИмяСтола** (необязательный), Тип: Строка — пустая строка означает
+  автоматическое имя с префиксом `VanessaExt_`
+
+Тип возвращаемого значения: Строка — JSON с полями `ok`, `ProcessId`,
+`StartTime`, `StartTimeUTC`, `State`, `Isolated`, `DesktopName`, `error`,
+`errorCode`. Для успешного запуска `Isolated = Истина`.
+
+```bsl
+Результат = ПрочитатьСтрокуJSON(
+	ВнешняяКомпонента.ЗапуститьПроцессВИзолированномРабочемСтоле(КоманднаяСтрока, "Normal", ""));
+Если Результат.ok Тогда
+	PID = Результат.ProcessId;
+	StartTime = Результат.StartTime;
+	ИмяСтола = Результат.DesktopName;
+КонецЕсли;
+```
+
+### <a name="GetIsolatedSession">ПолучитьИзолированныйСеанс(ИдентификаторПроцесса) / GetIsolatedSession</a>
+Возвращает JSON со сведениями о сеансе изолированного рабочего стола:
+`Isolated`, `ProcessId`, `DesktopName`, `StartTime`, `StartTimeUTC`.
+Если процесс не изолирован, `Isolated = Ложь`.
+
+### <a name="GetIsolatedDesktopList">ПолучитьСписокИзолированныхРабочихСтолов() / GetIsolatedDesktopList</a>
+Возвращает JSON-массив активных сеансов: `DesktopName`, `ProcessId`,
+`StartTime`.
 
 ### <a name="TerminateProcess">ЗавершитьПроцесс(ИдентификаторПроцесса, StartTime, Принудительно) / TerminateProcess</a>
 Завершает процесс только при совпадении пары `PID + StartTime`.

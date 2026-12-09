@@ -78,6 +78,8 @@ add_library(${TARGET} SHARED
 	src/ClipboardManager.h 
 	src/DesktopManager.cpp
 	src/DesktopManager.h
+	src/IsolatedDesktop.cpp
+	src/IsolatedDesktop.h
 	src/EducationShow.cpp
 	src/EducationShow.h
 	src/EventMonitor.cpp
