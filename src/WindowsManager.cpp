@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "WindowsManager.h"
+#include "IsolatedDesktop.h"
+
+#include <vector>
 
 int64_t WindowsManager::ActivateProcess(int64_t pid)
 {
@@ -35,25 +38,51 @@ static JSON WindowInfo(HWND hWnd, DWORD dwProcessId = 0)
 	return json;
 }
 
+// Собирает окна процесса. Для изолированного desktop используется
+// EnumDesktopWindows, для обычного — EnumWindows. isolated=true означает,
+// что окна могут быть невидимы на пользовательском desktop; фильтр
+// IsWindowVisible в этом случае не применяется.
+static bool CollectProcessWindows(DWORD pid, std::vector<HWND>& windows, bool& isolated)
+{
+	isolated = IsolatedDesktop::EnumProcessWindows(pid, windows);
+	if (isolated) return true;
+
+	windows.clear();
+	struct Context {
+		DWORD pid;
+		std::vector<HWND>* windows;
+	} context{ pid, &windows };
+
+	::EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL {
+		auto context = reinterpret_cast<Context*>(lParam);
+		if (!::IsWindow(hWnd)) return TRUE;
+		DWORD processId = 0;
+		::GetWindowThreadProcessId(hWnd, &processId);
+		if (context->pid == 0 || context->pid == processId) {
+			context->windows->push_back(hWnd);
+		}
+		return TRUE;
+	}, reinterpret_cast<LPARAM>(&context));
+	return false;
+}
+
 std::string WindowsManager::GetWindowList(int64_t pid)
 {
-	using EnumParam = std::pair<DWORD, JSON>;
-	EnumParam p{ (DWORD)pid, {} };
-	bool bResult = ::EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL
-		{
-			if (::IsWindow(hWnd) && ::IsWindowVisible(hWnd)) {
-				auto p = (EnumParam*)lParam;
-				DWORD dwProcessId;
-				::GetWindowThreadProcessId(hWnd, &dwProcessId);
-				if (p->first == 0 || p->first == dwProcessId) {
-					JSON j = WindowInfo(hWnd, dwProcessId);
-					p->second.push_back(j);
-				}
-			}
-			return TRUE;
-		}, (LPARAM)&p);
+	std::vector<HWND> windows;
+	bool isolated = false;
+	CollectProcessWindows(static_cast<DWORD>(pid), windows, isolated);
 
-	return p.second.dump();
+	JSON result = JSON::array();
+	for (HWND hWnd : windows) {
+		if (!::IsWindow(hWnd)) continue;
+		if (!isolated && !::IsWindowVisible(hWnd)) continue;
+		DWORD processId = 0;
+		::GetWindowThreadProcessId(hWnd, &processId);
+		if (pid == 0 || pid == processId) {
+			result.push_back(WindowInfo(hWnd, processId));
+		}
+	}
+	return result.dump();
 }
 
 std::string WindowsManager::GetWindowInfo(int64_t window)
@@ -91,57 +120,73 @@ int64_t WindowsManager::ActiveWindow()
 
 int64_t WindowsManager::GetTopProcessWindow(int64_t pid)
 {
-	using EnumParam = std::pair<DWORD, std::map<HWND, bool>>;
-	EnumParam p{ (DWORD)pid, {} };
-	bool bResult = ::EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL
-		{
-			if (::IsWindow(hWnd) && ::IsWindowVisible(hWnd)) {
-				auto p = (EnumParam*)lParam;
-				DWORD dwProcessId;
-				WCHAR buffer[256];
-				::GetWindowThreadProcessId(hWnd, &dwProcessId);
-				if (p->first == dwProcessId
-					&& ::GetClassName(hWnd, buffer, 256)
-					&& (wcscmp(L"V8TopLevelFrameSDIsec", buffer) == 0
-						|| wcscmp(L"V8TopLevelFrameSDI", buffer) == 0
-						|| wcscmp(L"V8TopLevelFrame", buffer) == 0
-						|| (std::wstring(buffer).substr(0, 8) == L"V8Window"))
-					) {
-					auto& map = p->second;
-					if (map.find(hWnd) == map.end()) map[hWnd] = true;
-					HWND hParent = ::GetWindow(hWnd, GW_OWNER);
-					if (hParent) map[hParent] = false;
-				}
-			}
-			return TRUE;
-		}, (LPARAM)&p);
-	for (auto it = p.second.begin(); it != p.second.end(); it++) {
-		if (it->second) return (int64_t)it->first;
+	std::vector<HWND> windows;
+	bool isolated = false;
+	CollectProcessWindows(static_cast<DWORD>(pid), windows, isolated);
+
+	// На изолированном desktop видны и служебные окна 1С (V8Window), которые
+	// могут иметь размер 1x1. Главное окно V8TopLevelFrameSDI должно иметь
+	// приоритет, иначе снимок процесса получается 1x1.
+	HWND best = nullptr;
+	int bestRank = 0;
+	long long bestArea = -1;
+	for (HWND hWnd : windows) {
+		if (!::IsWindow(hWnd)) continue;
+		if (!isolated && !::IsWindowVisible(hWnd)) continue;
+
+		DWORD processId = 0;
+		WCHAR buffer[256] = {};
+		::GetWindowThreadProcessId(hWnd, &processId);
+		if (pid != processId || !::GetClassName(hWnd, buffer, 256)) continue;
+
+		const std::wstring className(buffer);
+		const bool topLevel = (::GetWindow(hWnd, GW_OWNER) == nullptr);
+		int rank = 0;
+		if (topLevel
+			&& (className == L"V8TopLevelFrameSDIsec"
+				|| className == L"V8TopLevelFrameSDI"
+				|| className == L"V8TopLevelFrame")) {
+			rank = 4;
+		} else if (topLevel && className.compare(0, 8, L"V8Window") == 0) {
+			rank = 3;
+		} else if (className.compare(0, 8, L"V8Window") == 0) {
+			rank = 2;
+		}
+		if (rank == 0) continue;
+
+		RECT rect = {};
+		::GetWindowRect(hWnd, &rect);
+		const long long area = static_cast<long long>(rect.right - rect.left)
+			* static_cast<long long>(rect.bottom - rect.top);
+		if (rank > bestRank || (rank == bestRank && area > bestArea)) {
+			best = hWnd;
+			bestRank = rank;
+			bestArea = area;
+		}
 	}
-	return 0;
+	return (int64_t)best;
 }
 
 int64_t WindowsManager::GetMainProcessWindow(int64_t pid)
 {
-	using EnumParam = std::pair<DWORD, HWND>;
-	EnumParam p{ (DWORD)pid, 0 };
-	bool bResult = ::EnumWindows([](HWND hWnd, LPARAM lParam) -> BOOL
-		{
-			if (::IsWindow(hWnd) && ::IsWindowVisible(hWnd)) {
-				auto p = (EnumParam*)lParam;
-				DWORD dwProcessId;
-				WCHAR buffer[256];
-				::GetWindowThreadProcessId(hWnd, &dwProcessId);
-				if (p->first == dwProcessId
-					&& ::GetClassName(hWnd, buffer, 256)
-					&& wcscmp(L"V8TopLevelFrameSDI", buffer) == 0
-					) {
-					p->second = hWnd;
-				}
-			}
-			return TRUE;
-		}, (LPARAM)&p);
-	return (int64_t)p.second;
+	std::vector<HWND> windows;
+	bool isolated = false;
+	CollectProcessWindows(static_cast<DWORD>(pid), windows, isolated);
+
+	for (HWND hWnd : windows) {
+		if (!::IsWindow(hWnd)) continue;
+		if (!isolated && !::IsWindowVisible(hWnd)) continue;
+
+		DWORD processId = 0;
+		WCHAR buffer[256] = {};
+		::GetWindowThreadProcessId(hWnd, &processId);
+		if (pid == processId
+			&& ::GetClassName(hWnd, buffer, 256)
+			&& wcscmp(L"V8TopLevelFrameSDI", buffer) == 0) {
+			return (int64_t)hWnd;
+		}
+	}
+	return 0;
 }
 
 bool WindowsManager::SetWindowSize(int64_t window, int64_t w, int64_t h)
@@ -206,6 +251,18 @@ bool WindowsManager::Activate(int64_t window)
 {
 	HWND hWnd = HWND(window);
 	if (hWnd && IsWindow(hWnd) && IsWindowVisible(hWnd)) {
+		DWORD processId = 0;
+		::GetWindowThreadProcessId(hWnd, &processId);
+		if (IsolatedDesktop::IsIsolated(processId)) {
+			// На hidden desktop SetForegroundWindow не работает, а
+			// keybd_event отправил бы Alt на desktop пользователя.
+			if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+			ShowWindow(hWnd, SW_SHOW);
+			::SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			return true;
+		}
+
 		if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
 		keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
 		keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);

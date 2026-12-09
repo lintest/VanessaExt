@@ -6,7 +6,8 @@
 
 BOOL BaseHelper::ScreenManager::CaptureProcess(VH variant, int64_t pid)
 {
-	int64_t window = WindowsManager::GetTopProcessWindow(pid);
+	int64_t window = WindowsManager::GetMainProcessWindow(pid);
+	if (!window) window = WindowsManager::GetTopProcessWindow(pid);
 	return window && CaptureWindow(variant, window);
 }
 

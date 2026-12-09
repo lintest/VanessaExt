@@ -67,6 +67,8 @@ add_library(${TARGET} SHARED
 	src/AddInNative.def
 	src/AddInNative.h
 	src/AddInNative.rc
+	src/ActionRecorder.cpp
+	src/ActionRecorder.h
 	src/BaseHelper.h
 	src/ClickEffect.cpp
 	src/ClickEffect.h 	
@@ -76,6 +78,8 @@ add_library(${TARGET} SHARED
 	src/ClipboardManager.h 
 	src/DesktopManager.cpp
 	src/DesktopManager.h
+	src/IsolatedDesktop.cpp
+	src/IsolatedDesktop.h
 	src/EducationShow.cpp
 	src/EducationShow.h
 	src/EventMonitor.cpp

@@ -2,6 +2,7 @@
 
 ### Состав библиотеки
 - <a href="WindowsControl.md">WindowsControl</a>
+- <a href="IsolatedDesktop.md">Изолированные рабочие столы (Windows)</a>
 - <a href="ProcessControl.md">ProcessControl</a>
 - <a href="ClipboardControl.md">ClipboardControl</a>
 - <a href="GitFor1C.md">GitFor1C</a>
