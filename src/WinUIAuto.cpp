@@ -318,12 +318,6 @@ UICacheRequest::UICacheRequest(WinUIAuto& owner, bool withState)
 	cache->AddProperty(UIA_IsPasswordPropertyId);
 	cache->AddProperty(UIA_IsValuePatternAvailablePropertyId);
 	cache->AddProperty(UIA_ValueIsReadOnlyPropertyId);
-	if (withState) {
-		cache->AddProperty(UIA_IsSelectionItemPatternAvailablePropertyId);
-		cache->AddProperty(UIA_SelectionItemIsSelectedPropertyId);
-		cache->AddProperty(UIA_IsTogglePatternAvailablePropertyId);
-		cache->AddProperty(UIA_ToggleToggleStatePropertyId);
-	}
 	cache->put_TreeScope(TreeScope_Subtree);
 }
 
@@ -413,42 +407,6 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueIsReadOnlyPropertyId, &valueReadOnly))
 		&& valueReadOnly.vt == VT_BOOL) {
 		json["ValueIsReadOnly"] = valueReadOnly.boolVal != VARIANT_FALSE;
-	}
-
-	if (cache.hasState()) {
-		CComVariant selectionAvailable;
-		bool selectionSupported = false;
-		if (SUCCEEDED(element->GetCachedPropertyValue(UIA_IsSelectionItemPatternAvailablePropertyId, &selectionAvailable))
-			&& selectionAvailable.vt == VT_BOOL) {
-			selectionSupported = selectionAvailable.boolVal != VARIANT_FALSE;
-			json["IsSelectionItemPatternAvailable"] = selectionSupported;
-		}
-		if (selectionSupported) {
-			CComVariant selected;
-			if (SUCCEEDED(element->GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId, &selected))
-				&& selected.vt == VT_BOOL) {
-				json["SelectionItemIsSelected"] = selected.boolVal != VARIANT_FALSE;
-			}
-		}
-
-		CComVariant toggleAvailable;
-		bool toggleSupported = false;
-		if (SUCCEEDED(element->GetCachedPropertyValue(UIA_IsTogglePatternAvailablePropertyId, &toggleAvailable))
-			&& toggleAvailable.vt == VT_BOOL) {
-			toggleSupported = toggleAvailable.boolVal != VARIANT_FALSE;
-			json["IsTogglePatternAvailable"] = toggleSupported;
-		}
-		if (toggleSupported) {
-			CComVariant toggleState;
-			if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId, &toggleState))) {
-				switch (toggleState.vt) {
-				case VT_I4: json["ToggleToggleState"] = (int64_t)toggleState.lVal; break;
-				case VT_UI4: json["ToggleToggleState"] = (int64_t)toggleState.ulVal; break;
-				case VT_INT: json["ToggleToggleState"] = (int64_t)toggleState.intVal; break;
-				case VT_UINT: json["ToggleToggleState"] = (int64_t)toggleState.uintVal; break;
-				}
-			}
-		}
 	}
 
 	json["Id"] = runtimeIdString(element);
