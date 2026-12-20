@@ -37,8 +37,10 @@ class WinUIAuto;
 class UICacheRequest {
 private:
 	UIAutoUniquePtr<IUIAutomationCacheRequest> cache;
+	bool m_state = false;
 public:
-	UICacheRequest(WinUIAuto& owner);
+	UICacheRequest(WinUIAuto& owner, bool withState = false);
+	bool hasState() const { return m_state; }
 	operator IUIAutomationCacheRequest* () { return cache.get(); }
 	IUIAutomationCacheRequest* operator->() { return cache.get(); }
 };

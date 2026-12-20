@@ -298,8 +298,9 @@ static std::string type2str(CONTROLTYPEID typeId) {
 	}
 }
 
-UICacheRequest::UICacheRequest(WinUIAuto& owner)
+UICacheRequest::UICacheRequest(WinUIAuto& owner, bool withState)
 {
+	m_state = withState;
 	owner.getAutomation()->CreateCacheRequest(UI(cache));
 	cache->AddProperty(UIA_RuntimeIdPropertyId);
 	cache->AddProperty(UIA_BoundingRectanglePropertyId);
@@ -427,7 +428,8 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 		if (gotClickable) { json["x"] = point.x; json["y"] = point.y; }
 
 	CComVariant value;
-	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueValuePropertyId, &value)))
+	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueValuePropertyId, &value))
+		&& value.vt == VT_BSTR)
 		if (auto length = SysStringLen(value.bstrVal))
 			json["Value"] = WC2MB(std::wstring(value.bstrVal, length));
 
@@ -493,7 +495,7 @@ WinUIAuto::~WinUIAuto()
 
 std::string WinUIAuto::GetFocusedElement()
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	if (FAILED(m_automation->GetFocusedElementBuildCache(cache, UI(element)))) return {};
 	if (element.get() == nullptr) return {};
@@ -534,7 +536,7 @@ std::string WinUIAuto::GetElements(const std::string& id, int64_t level)
 
 std::string WinUIAuto::ElementById(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	cache->put_TreeScope(TreeScope_Element);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	find(id, cache, UI(element));
@@ -545,7 +547,7 @@ std::string WinUIAuto::ElementById(const std::string& id)
 std::string WinUIAuto::ElementFromPoint(int x, int y)
 {
 	POINT p{ x, y };
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	if (FAILED(m_automation->ElementFromPointBuildCache(p, cache, UI(element)))) return {};
 	return info(element.get(), cache).dump();
@@ -728,7 +730,7 @@ bool WinUIAuto::FocusElement(const std::string& id)
 
 std::string WinUIAuto::GetParentElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	cache->put_TreeScope(TreeScope_Parent);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
@@ -745,7 +747,7 @@ std::string WinUIAuto::GetParentElement(const std::string& id)
 
 std::string WinUIAuto::GetNextElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
 	if (child.get() == nullptr) return {};
@@ -760,7 +762,7 @@ std::string WinUIAuto::GetNextElement(const std::string& id)
 
 std::string WinUIAuto::GetPreviousElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
 	if (child.get() == nullptr) return {};
@@ -792,7 +794,8 @@ std::wstring WinUIAuto::GetElementValue(const std::string& id)
 	if (element.get() == nullptr) return {};
 
 	CComVariant value;
-	if (SUCCEEDED(element->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &value)))
+	if (SUCCEEDED(element->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &value))
+		&& value.vt == VT_BSTR)
 		if (auto length = SysStringLen(value.bstrVal))
 			return std::wstring(value.bstrVal, length);
 
