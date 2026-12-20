@@ -12,7 +12,7 @@ skip_tags: true
 
 environment:
   matrix:
-    - APPVEYOR_BUILD_WORKER_IMAGE: Ubuntu1804
+    - APPVEYOR_BUILD_WORKER_IMAGE: Ubuntu
       job_name: Linux
     - APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2019
       job_depends_on: Linux
@@ -118,9 +118,9 @@ for:
       only:
         - job_name: Linux
 
-    # Образ Ubuntu1804 в AppVeyor подменён на 20.04 (в логах ставятся пакеты 2.31),
-    # поэтому glibc-символы артефакта уезжают в GLIBC_2.28/2.29 и компонента не
-    # загружается на 18.04/20.04. Собираем в контейнере с настоящим 18.04.
+    # Образ Ubuntu1804 удалён в AppVeyor; сборка идёт в контейнере ubuntu:18.04,
+    # чтобы glibc-символы артефакта оставались на уровне GLIBC_2.27 (gcc-7)
+    # и компонента загружалась на 18.04/20.04.
     install:
       - sh: 'echo "Linux: зависимости и сборка выполняются в контейнере ubuntu:18.04"'
 
