@@ -298,8 +298,9 @@ static std::string type2str(CONTROLTYPEID typeId) {
 	}
 }
 
-UICacheRequest::UICacheRequest(WinUIAuto& owner)
+UICacheRequest::UICacheRequest(WinUIAuto& owner, bool withState)
 {
+	m_state = withState;
 	owner.getAutomation()->CreateCacheRequest(UI(cache));
 	cache->AddProperty(UIA_RuntimeIdPropertyId);
 	cache->AddProperty(UIA_BoundingRectanglePropertyId);
@@ -317,6 +318,12 @@ UICacheRequest::UICacheRequest(WinUIAuto& owner)
 	cache->AddProperty(UIA_IsPasswordPropertyId);
 	cache->AddProperty(UIA_IsValuePatternAvailablePropertyId);
 	cache->AddProperty(UIA_ValueIsReadOnlyPropertyId);
+	if (withState) {
+		cache->AddProperty(UIA_IsSelectionItemPatternAvailablePropertyId);
+		cache->AddProperty(UIA_SelectionItemIsSelectedPropertyId);
+		cache->AddProperty(UIA_IsTogglePatternAvailablePropertyId);
+		cache->AddProperty(UIA_ToggleToggleStatePropertyId);
+	}
 	cache->put_TreeScope(TreeScope_Subtree);
 }
 
@@ -408,6 +415,42 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 		json["ValueIsReadOnly"] = valueReadOnly.boolVal != VARIANT_FALSE;
 	}
 
+	if (cache.hasState()) {
+		CComVariant selectionAvailable;
+		bool selectionSupported = false;
+		if (SUCCEEDED(element->GetCachedPropertyValue(UIA_IsSelectionItemPatternAvailablePropertyId, &selectionAvailable))
+			&& selectionAvailable.vt == VT_BOOL) {
+			selectionSupported = selectionAvailable.boolVal != VARIANT_FALSE;
+			json["IsSelectionItemPatternAvailable"] = selectionSupported;
+		}
+		if (selectionSupported) {
+			CComVariant selected;
+			if (SUCCEEDED(element->GetCachedPropertyValue(UIA_SelectionItemIsSelectedPropertyId, &selected))
+				&& selected.vt == VT_BOOL) {
+				json["SelectionItemIsSelected"] = selected.boolVal != VARIANT_FALSE;
+			}
+		}
+
+		CComVariant toggleAvailable;
+		bool toggleSupported = false;
+		if (SUCCEEDED(element->GetCachedPropertyValue(UIA_IsTogglePatternAvailablePropertyId, &toggleAvailable))
+			&& toggleAvailable.vt == VT_BOOL) {
+			toggleSupported = toggleAvailable.boolVal != VARIANT_FALSE;
+			json["IsTogglePatternAvailable"] = toggleSupported;
+		}
+		if (toggleSupported) {
+			CComVariant toggleState;
+			if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ToggleToggleStatePropertyId, &toggleState))) {
+				switch (toggleState.vt) {
+				case VT_I4: json["ToggleToggleState"] = (int64_t)toggleState.lVal; break;
+				case VT_UI4: json["ToggleToggleState"] = (int64_t)toggleState.ulVal; break;
+				case VT_INT: json["ToggleToggleState"] = (int64_t)toggleState.intVal; break;
+				case VT_UINT: json["ToggleToggleState"] = (int64_t)toggleState.uintVal; break;
+				}
+			}
+		}
+	}
+
 	json["Id"] = runtimeIdString(element);
 
 	RECT rect;
@@ -427,7 +470,8 @@ JSON WinUIAuto::info(IUIAutomationElement* element, UICacheRequest& cache, int64
 		if (gotClickable) { json["x"] = point.x; json["y"] = point.y; }
 
 	CComVariant value;
-	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueValuePropertyId, &value)))
+	if (SUCCEEDED(element->GetCachedPropertyValue(UIA_ValueValuePropertyId, &value))
+		&& value.vt == VT_BSTR)
 		if (auto length = SysStringLen(value.bstrVal))
 			json["Value"] = WC2MB(std::wstring(value.bstrVal, length));
 
@@ -493,7 +537,7 @@ WinUIAuto::~WinUIAuto()
 
 std::string WinUIAuto::GetFocusedElement()
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	if (FAILED(m_automation->GetFocusedElementBuildCache(cache, UI(element)))) return {};
 	if (element.get() == nullptr) return {};
@@ -534,7 +578,7 @@ std::string WinUIAuto::GetElements(const std::string& id, int64_t level)
 
 std::string WinUIAuto::ElementById(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	cache->put_TreeScope(TreeScope_Element);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	find(id, cache, UI(element));
@@ -545,7 +589,7 @@ std::string WinUIAuto::ElementById(const std::string& id)
 std::string WinUIAuto::ElementFromPoint(int x, int y)
 {
 	POINT p{ x, y };
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> element;
 	if (FAILED(m_automation->ElementFromPointBuildCache(p, cache, UI(element)))) return {};
 	return info(element.get(), cache).dump();
@@ -728,7 +772,7 @@ bool WinUIAuto::FocusElement(const std::string& id)
 
 std::string WinUIAuto::GetParentElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	cache->put_TreeScope(TreeScope_Parent);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
@@ -745,7 +789,7 @@ std::string WinUIAuto::GetParentElement(const std::string& id)
 
 std::string WinUIAuto::GetNextElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
 	if (child.get() == nullptr) return {};
@@ -760,7 +804,7 @@ std::string WinUIAuto::GetNextElement(const std::string& id)
 
 std::string WinUIAuto::GetPreviousElement(const std::string& id)
 {
-	UICacheRequest cache(*this);
+	UICacheRequest cache(*this, true);
 	UIAutoUniquePtr<IUIAutomationElement> child;
 	find(id, cache, UI(child));
 	if (child.get() == nullptr) return {};
@@ -792,7 +836,8 @@ std::wstring WinUIAuto::GetElementValue(const std::string& id)
 	if (element.get() == nullptr) return {};
 
 	CComVariant value;
-	if (SUCCEEDED(element->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &value)))
+	if (SUCCEEDED(element->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &value))
+		&& value.vt == VT_BSTR)
 		if (auto length = SysStringLen(value.bstrVal))
 			return std::wstring(value.bstrVal, length);
 
