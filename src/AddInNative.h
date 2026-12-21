@@ -78,6 +78,8 @@ protected:
 		operator double() const;
 		operator bool() const;
 		operator int() const;
+		std::u16string asString() const;
+		bool asBool() const;
 		uint32_t size() const;
 		TYPEVAR type() const;
 		char* data();

@@ -16,12 +16,14 @@
 - Эмуляция действий пользователя
 - Доступ к данным буфера обмена
 - Базовая поддержка Git
+- Регулярные выражения, совместимые с VBScript.RegExp (Windows и Linux)
 
 ### Состав библиотеки
 - <a href="Docs/WindowsControl.md">WindowsControl</a>
 - <a href="Docs/ProcessControl.md">ProcessControl</a>
 - <a href="Docs/ClipboardControl.md">ClipboardControl</a>
 - <a href="Docs/GitFor1C.md">GitFor1C</a>
+- <a href="Docs/RegExp.md">RegExp</a>
 
 ### Общая информация
 - <a href="Docs/README.md">Использование: установка и подключение</a>
