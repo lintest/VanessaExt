@@ -652,57 +652,186 @@ BOOL BaseHelper::ScreenManager::SetCursorPos(int64_t x, int64_t y)
 	return true;
 }
 
-#include <X11/keysymdef.h>
+#include <X11/keysym.h>
+#include <stdexcept>
+
+// Converts a Windows virtual-key code to an X11 keysym.
+static KeySym VirtualKeyToKeysym(WORD vk) {
+	switch (vk) {
+	case 0x03: return XK_Cancel;
+	case 0x08: return XK_BackSpace;
+	case 0x09: return XK_Tab;
+	case 0x0C: return XK_Clear;
+	case 0x0D: return XK_Return;
+	case 0x10: return XK_Shift_L;
+	case 0x11: return XK_Control_L;
+	case 0x12: return XK_Alt_L;
+	case 0x13: return XK_Pause;
+	case 0x14: return XK_Caps_Lock;
+	case 0x1B: return XK_Escape;
+	case 0x20: return XK_space;
+	case 0x21: return XK_Page_Up;
+	case 0x22: return XK_Page_Down;
+	case 0x23: return XK_End;
+	case 0x24: return XK_Home;
+	case 0x25: return XK_Left;
+	case 0x26: return XK_Up;
+	case 0x27: return XK_Right;
+	case 0x28: return XK_Down;
+	case 0x29: return XK_Select;
+	case 0x2A: return XK_Print;
+	case 0x2B: return XK_Execute;
+	case 0x2C: return XK_Print;
+	case 0x2D: return XK_Insert;
+	case 0x2E: return XK_Delete;
+	case 0x2F: return XK_Help;
+	case 0x5B: return XK_Super_L;
+	case 0x5C: return XK_Super_R;
+	case 0x5D: return XK_Menu;
+	case 0x5F: return XStringToKeysym("XF86Sleep");
+	case 0x6A: return XK_KP_Multiply;
+	case 0x6B: return XK_KP_Add;
+	case 0x6C: return XK_KP_Separator;
+	case 0x6D: return XK_KP_Subtract;
+	case 0x6E: return XK_KP_Decimal;
+	case 0x6F: return XK_KP_Divide;
+	case 0x90: return XK_Num_Lock;
+	case 0x91: return XK_Scroll_Lock;
+	case 0xA0: return XK_Shift_L;
+	case 0xA1: return XK_Shift_R;
+	case 0xA2: return XK_Control_L;
+	case 0xA3: return XK_Control_R;
+	case 0xA4: return XK_Alt_L;
+	case 0xA5: return XK_Alt_R;
+	case 0xA6: return XStringToKeysym("XF86Back");
+	case 0xA7: return XStringToKeysym("XF86Forward");
+	case 0xA8: return XStringToKeysym("XF86Refresh");
+	case 0xA9: return XStringToKeysym("XF86Stop");
+	case 0xAA: return XStringToKeysym("XF86Search");
+	case 0xAB: return XStringToKeysym("XF86Favorites");
+	case 0xAC: return XStringToKeysym("XF86HomePage");
+	case 0xAD: return XStringToKeysym("XF86AudioMute");
+	case 0xAE: return XStringToKeysym("XF86AudioLowerVolume");
+	case 0xAF: return XStringToKeysym("XF86AudioRaiseVolume");
+	case 0xB0: return XStringToKeysym("XF86AudioNext");
+	case 0xB1: return XStringToKeysym("XF86AudioPrev");
+	case 0xB2: return XStringToKeysym("XF86AudioStop");
+	case 0xB3: return XStringToKeysym("XF86AudioPlay");
+	case 0xB4: return XStringToKeysym("XF86Mail");
+	case 0xB5: return XStringToKeysym("XF86AudioMedia");
+	case 0xB6: return XStringToKeysym("XF86Launch0");
+	case 0xB7: return XStringToKeysym("XF86Launch1");
+	case 0xBA: return XK_semicolon;
+	case 0xBB: return XK_equal;
+	case 0xBC: return XK_comma;
+	case 0xBD: return XK_minus;
+	case 0xBE: return XK_period;
+	case 0xBF: return XK_slash;
+	case 0xC0: return XK_grave;
+	case 0xDB: return XK_bracketleft;
+	case 0xDC: return XK_backslash;
+	case 0xDD: return XK_bracketright;
+	case 0xDE: return XK_apostrophe;
+	}
+	if (vk >= 0x30 && vk <= 0x39) return XK_0 + (vk - 0x30);
+	if (vk >= 0x41 && vk <= 0x5A) return XK_A + (vk - 0x41);
+	if (vk >= 0x60 && vk <= 0x69) return XK_KP_0 + (vk - 0x60);
+	if (vk >= 0x70 && vk <= 0x87) return XK_F1 + (vk - 0x70);
+	return NoSymbol;
+}
 
 class BaseHelper::ScreenManager::Hotkey
 	: private std::vector<KeyCode>
 {
 private:
 	Display* m_display;
+	void close() {
+		if (m_display) {
+			XCloseDisplay(m_display);
+			m_display = nullptr;
+		}
+	}
+	void addKeysym(KeySym keysym) {
+		if (!m_display) throw std::runtime_error("Failed to open X11 display");
+		if (keysym == NoSymbol) throw std::runtime_error("Failed to parse hotkey string");
+		KeyCode keycode = XKeysymToKeycode(m_display, keysym);
+		if (!keycode) throw std::runtime_error("No keycode for keysym: " + std::to_string(keysym));
+		push_back(keycode);
+	}
+	void addVirtualKey(WORD vk) {
+		KeySym keysym = VirtualKeyToKeysym(vk);
+		if (keysym == NoSymbol) throw std::runtime_error("Unsupported virtual key code: " + std::to_string(vk) + " (no X11 keysym)");
+		addKeysym(keysym);
+	}
 public:
 	Hotkey(VH keys) {
 		m_display = XOpenDisplay(NULL);
-		if (keys.type() == VTYPE_PWSTR) {
-			add(std::wstring(keys));
+		try {
+			if (keys.type() == VTYPE_PWSTR) {
+				add(std::wstring(keys));
+			}
+			else if (keys.type() == VTYPE_I4) {
+				int64_t flags = (int64_t)keys;
+				if (flags & 0x04) addKeysym(XK_Shift_L);
+				if (flags & 0x08) addKeysym(XK_Control_L);
+				if (flags & 0x10) addKeysym(XK_Alt_L);
+			}
 		}
-		else if (keys.type() == VTYPE_I4) {
-			WORD flags = (int64_t)keys;
-			if (flags & 0x04) add(XK_Shift_L);
-			if (flags & 0x08) add(XK_Control_L);
-			if (flags & 0x10) add(XK_Alt_L);
+		catch (...) {
+			close();
+			throw;
 		}
 	}
 	Hotkey(VH keys, int64_t flags) {
 		m_display = XOpenDisplay(NULL);
-		if (keys.type() == VTYPE_PWSTR) {
-			add(std::wstring(keys));
+		try {
+			if (keys.type() == VTYPE_PWSTR) {
+				add(std::wstring(keys));
+			}
+			else if (keys.type() == VTYPE_I4) {
+				if (flags & 0x04) addKeysym(XK_Shift_L);
+				if (flags & 0x08) addKeysym(XK_Control_L);
+				if (flags & 0x10) addKeysym(XK_Alt_L);
+				int64_t key = (int64_t)keys;
+				if (key < 0 || key > 0xFFFF) throw std::runtime_error("Invalid virtual key code: " + std::to_string(key));
+				if (key) addVirtualKey((WORD)key);
+			}
 		}
-		else if (keys.type() == VTYPE_I4) {
-			if (flags & 0x04) add(XK_Shift_L);
-			if (flags & 0x08) add(XK_Control_L);
-			if (flags & 0x10) add(XK_Alt_L);
-			auto key = (WORD)(int64_t)keys;
-			if (key) add(key);
+		catch (...) {
+			close();
+			throw;
 		}
 	}
 	virtual ~Hotkey() {
-		if (m_display) XCloseDisplay(m_display);
+		close();
 	}
 	void add(const std::wstring& text) {
 		auto json = JSON::parse(WC2MB(text));
-		for (JSON::iterator it = json.begin(); it != json.end(); ++it) {
-			add(it.value());
+		if (!json.is_array()) throw std::runtime_error("Failed to parse hotkey string: expected JSON array");
+		for (const auto& value : json) {
+			add(value);
 		}
 	}
-	void add(JSON value) {
-		KeySym keysym = NoSymbol; 
-		std::cout << "JSON: " << value.get<std::string>();
-		if (value.is_string()) keysym = StringToKeysym(value.get<std::string>());
-		else if (value.is_number()) keysym = value.get<unsigned long>();
-		if (keysym == NoSymbol) throw u"Failed to parse hotkey string";
-		KeyCode keycode = XKeysymToKeycode(m_display, keysym);
-		std::wcout << std::endl << keysym << " : " << keycode << std::endl;
-		push_back(keycode);
+	void add(const JSON& value) {
+		if (value.is_string()) {
+			std::string name = value.get<std::string>();
+			KeySym keysym = StringToKeysym(name);
+			if (keysym == NoSymbol) throw std::runtime_error("Failed to parse hotkey string: " + name);
+			addKeysym(keysym);
+		}
+		else if (value.is_number_unsigned()) {
+			auto code = value.get<uint64_t>();
+			if (code > 0xFFFF) throw std::runtime_error("Invalid virtual key code: " + std::to_string(code));
+			addVirtualKey((WORD)code);
+		}
+		else if (value.is_number_integer()) {
+			auto code = value.get<int64_t>();
+			if (code < 0 || code > 0xFFFF) throw std::runtime_error("Invalid virtual key code: " + std::to_string(code));
+			addVirtualKey((WORD)code);
+		}
+		else {
+			throw std::runtime_error("Failed to parse hotkey string");
+		}
 	}
 	KeySym StringToKeysym(const std::string &value) {
 		const char* text = value.c_str();
@@ -751,11 +880,17 @@ BOOL BaseHelper::ScreenManager::EmulateClick(int64_t button, VH keys)
 	default: button = 1; break; // left
 	}
 
-	Hotkey hotkey(keys);
-	hotkey.down();
-	XTestFakeButtonEvent(display, button, true, CurrentTime);
-	XTestFakeButtonEvent(display, button, false, CurrentTime);
-	hotkey.up();
+	try {
+		Hotkey hotkey(keys);
+		hotkey.down();
+		XTestFakeButtonEvent(display, button, true, CurrentTime);
+		XTestFakeButtonEvent(display, button, false, CurrentTime);
+		hotkey.up();
+	}
+	catch (...) {
+		XCloseDisplay(display);
+		throw;
+	}
 	XFlush(display);
 	XCloseDisplay(display);
 	return true;
@@ -767,11 +902,17 @@ BOOL BaseHelper::ScreenManager::EmulateWheel(int64_t sign, VH keys)
 	if (!display) return false;
 	unsigned int button = sign < 0 ? 5 : 4;
 
-	Hotkey hotkey(keys);
-	hotkey.down();
-	XTestFakeButtonEvent(display, button, true, CurrentTime);
-	XTestFakeButtonEvent(display, button, false, CurrentTime);
-	hotkey.up();
+	try {
+		Hotkey hotkey(keys);
+		hotkey.down();
+		XTestFakeButtonEvent(display, button, true, CurrentTime);
+		XTestFakeButtonEvent(display, button, false, CurrentTime);
+		hotkey.up();
+	}
+	catch (...) {
+		XCloseDisplay(display);
+		throw;
+	}
 	XFlush(display);
 	XCloseDisplay(display);
 	return true;
