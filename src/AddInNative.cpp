@@ -728,7 +728,41 @@ AddInNative::VarinantHelper::operator std::u16string() const
 {
 	if (pvar == nullptr) throw std::bad_variant_access();
 	if (pvar->vt != VTYPE_PWSTR) throw error(VTYPE_PWSTR);
-	return reinterpret_cast<char16_t*>(pvar->pwstrVal);
+	if (!pvar->pwstrVal) return std::u16string();
+	return std::u16string(reinterpret_cast<const char16_t*>(pvar->pwstrVal), pvar->wstrLen);
+}
+
+std::u16string AddInNative::VarinantHelper::asString() const
+{
+	if (pvar == nullptr) {
+		throw std::u16string((addin && addin->alias) ? u"Неопределённый параметр" : u"Undefined parameter");
+	}
+	if (pvar->vt == VTYPE_EMPTY) return std::u16string();
+	if (pvar->vt != VTYPE_PWSTR) {
+		throw std::u16string((addin && addin->alias) ? u"Ожидается строковый параметр" : u"Expected string parameter");
+	}
+	if (!pvar->pwstrVal) return std::u16string();
+	return std::u16string(reinterpret_cast<const char16_t*>(pvar->pwstrVal), pvar->wstrLen);
+}
+
+bool AddInNative::VarinantHelper::asBool() const
+{
+	if (pvar == nullptr) {
+		throw std::u16string((addin && addin->alias) ? u"Неопределённый параметр" : u"Undefined parameter");
+	}
+	switch (TV_VT(pvar)) {
+	case VTYPE_BOOL:
+		return pvar->bVal;
+	case VTYPE_R4:
+	case VTYPE_R8:
+		return pvar->dblVal != 0.0;
+	case VTYPE_I2:
+	case VTYPE_I4:
+	case VTYPE_UI1:
+		return pvar->lVal != 0;
+	default:
+		throw std::u16string((addin && addin->alias) ? u"Ожидается булев параметр" : u"Expected boolean parameter");
+	}
 }
 
 AddInNative::VarinantHelper::operator int64_t() const

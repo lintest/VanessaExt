@@ -6,6 +6,7 @@
 - <a href="ProcessControl.md">ProcessControl</a>
 - <a href="ClipboardControl.md">ClipboardControl</a>
 - <a href="GitFor1C.md">GitFor1C</a>
+- <a href="RegExp.md">RegExp (VBScript-совместимые регулярные выражения)</a>
 
 Внешние компоненты в составе библиотеки поддерживают как синхронный, так и асинхронный вызов.
 Для асинхронного вызова в полном соответствии с документацией Синтакс-помощника
