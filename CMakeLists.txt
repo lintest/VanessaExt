@@ -104,6 +104,10 @@ add_library(${TARGET} SHARED
 	src/ProcessUtils.h
 	src/RegExpControl.cpp
 	src/RegExpControl.h
+	src/RegExpEngine.cpp
+	src/RegExpEngine.h
+	src/RegExpVBScriptComponent.cpp
+	src/RegExpVBScriptComponent.h
 	src/SoundEffect.cpp
 	src/SoundEffect.h 	
 	src/ScreenManager.cpp 
