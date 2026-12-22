@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="UTF-8"?>
+<?xml version="1.0" encoding="UTF-8"?>
 <ConfigDumpInfo xmlns="http://v8.1c.ru/8.3/xcf/dumpinfo" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" format="Hierarchical" version="2.10">
 	<ConfigVersions>
 		<Metadata name="Configuration.Configuration" id="6c3057b5-adcc-440f-816c-c1e591ef7057" configVersion="937ff420de53c941af96da3054c4c22700000000"/>
@@ -19,5 +19,8 @@
 		<Metadata name="Language.Russian" id="3a7fd5e0-8d9c-4282-8e2e-df065e2f8f3e" configVersion="99d5d6df6d66b843bae18f9119a99cae00000000"/>
 		<Metadata name="Role.Administrator" id="1aaa550f-2182-42f3-97e9-8d580225218e" configVersion="024dd5154c70b540a898c99e15eca3c700000000"/>
 		<Metadata name="Role.Administrator.Rights" id="1aaa550f-2182-42f3-97e9-8d580225218e.0" configVersion="879957007b481d44a9ad4aa5cd59503100000000"/>
+		<Metadata name="CommonModule.ОткрытиеТестируемойОбработки" id="0f7e97a1-70c2-4ddf-8396-36d7b2be82a6" configVersion="d8386f69f0094d3484702255bc71540f00000000">
+			<Metadata name="CommonModule.ОткрытиеТестируемойОбработки.Module" id="a39d74bb-9435-446e-afca-499ee7a319e6"/>
+		</Metadata>
 	</ConfigVersions>
 </ConfigDumpInfo>
