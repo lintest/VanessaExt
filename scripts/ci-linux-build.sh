@@ -11,7 +11,8 @@
 #
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:18.04 bash scripts/ci-linux-build.sh
 #
-# Ожидает переменную APPVEYOR_BUILD_VERSION (номер сборки для version.h).
+# Номер сборки для version.h берётся из BUILD_VERSION (GitHub Actions) или из
+# APPVEYOR_BUILD_VERSION (AppVeyor) — скрипт общий для двух CI.
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
@@ -40,6 +41,24 @@ update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-7 100 \
 update-alternatives --set gcc "/usr/bin/gcc-7"
 gcc --version
 
+echo "== CMake"
+# Системный CMake в Ubuntu 18.04 — 3.10, а CMakeLists.txt требует 3.13, и
+# FindBoost из 3.10 не знает Boost новее 1.66: на 1.92 он предупреждает про
+# неверные зависимости компонентов, а подавляет это только
+# Boost_NO_WARN_NEW_VERSIONS из CMake 3.20. Бинарник Kitware собран на glibc 2.17,
+# поэтому на 18.04 запускается. Установка обязательна — тихого отката на
+# системный CMake нет, иначе конфигурирование упадёт на cmake_minimum_required.
+CMAKE_VERSION=3.20.6
+if [ ! -x /opt/cmake/bin/cmake ]; then
+  curl -sSfL -o /tmp/cmake.tar.gz \
+    "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz"
+  mkdir -p /opt/cmake
+  tar xzf /tmp/cmake.tar.gz -C /opt/cmake --strip-components=1
+  rm -f /tmp/cmake.tar.gz
+fi
+export PATH="/opt/cmake/bin:${PATH}"
+cmake --version | head -n1
+
 # Контейнер работает от root, а /src смонтирован от uid хоста: без этого git
 # отказывается работать с репозиторием и падает с «dubious ownership».
 git config --global --add safe.directory '*'
@@ -47,38 +66,69 @@ git config --global --add safe.directory '*'
 echo "== RE-flex"
 # RE-flex в репозитории — gitlink (подмодуль): после checkout это пустая папка,
 # поэтому проверяем именно наличие .git, а не каталога.
-if [ ! -d RE-flex/.git ]; then
-  rm -rf RE-flex
-  git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
+# Готовый bin/reflex приходит из кэша CI — тогда клон и сборка не нужны.
+if [ ! -x RE-flex/bin/reflex ]; then
+  if [ ! -d RE-flex/.git ]; then
+    rm -rf RE-flex
+    git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
+  fi
+  (
+    cd RE-flex
+    git checkout -q -B version v3.0.1
+    ./clean.sh
+    ./build.sh
+  )
+else
+  echo "RE-flex/bin/reflex уже собран — пропускаю"
 fi
-(
-  cd RE-flex
-  git checkout -q -B version v3.0.1
-  ./clean.sh
-  ./build.sh
-)
 
 echo "== OpenCV"
 # Build.OpenCV.sh ожидает уже развёрнутый исходник (в старом пайплайне его
 # клонировали отдельным шагом install).
-if [ ! -d opencv-4.5.2 ]; then
-  git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
+# Установленные деревья приходят из кэша CI — тогда сборка пропускается.
+if [ ! -d opencv-x32 ] || [ ! -d opencv-x64 ]; then
+  if [ ! -d opencv-4.5.2 ]; then
+    git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
+  fi
+  ./Build.OpenCV.sh
+else
+  echo "opencv-x32 и opencv-x64 уже собраны — пропускаю"
 fi
-./Build.OpenCV.sh
 
 echo "== Boost"
-if [ ! -d boost_1_84_0 ]; then
-  curl -sSfL -o boost_1_84_0.tar.gz \
-    https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.gz
-  tar xzf boost_1_84_0.tar.gz
+# Каталог boost_1_92_0 может прийти из кэша CI частично: там лежат только
+# заголовки (boost/) и собранные библиотеки (stage/lib), без bootstrap.sh и b2.
+# Поэтому проверяем наличие самого скрипта загрузки, а не каталога: tar
+# распакуется поверх и добавит недостающие файлы, не тронув stage/lib.
+if [ ! -f boost_1_92_0/bootstrap.sh ]; then
+  curl -sSfL -o boost_1_92_0.tar.gz \
+    https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
+  tar xzf boost_1_92_0.tar.gz
 fi
 # В tar-архиве boost нет готового b2 — его собирает bootstrap.sh.
-if [ ! -x boost_1_84_0/b2 ]; then
-  ( cd boost_1_84_0 && ./bootstrap.sh )
+if [ ! -x boost_1_92_0/b2 ]; then
+  ( cd boost_1_92_0 && ./bootstrap.sh )
 fi
 
 echo "== version.h"
-echo "#define VERSION_FULL \"${APPVEYOR_BUILD_VERSION:-0.0.0}\"" > version.h
+BUILD_VERSION="${BUILD_VERSION:-${APPVEYOR_BUILD_VERSION:-0.0.0}}"
+echo "сборка ${BUILD_VERSION}"
+# Формат ровно как у manifest.ps1: значение БЕЗ кавычек и полный набор
+# макросов. AddInNative::version() возвращает STRINGIZE(VERSION_FULL), то есть
+# подставляет значение как есть; с кавычками в определении компонента отдавала
+# бы "1.4.0.42" вместе с кавычками, а на Windows — 1.4.0.42. Набор макросов
+# держим одинаковым с manifest.ps1, иначе version.h зависит от того, какой job
+# собрал библиотеку.
+IFS='.' read -r V1 V2 V3 V4 <<< "${BUILD_VERSION}"
+cat > version.h <<EOF
+#define VER_FILENAME VanessaExt
+#define VERSION_FULL ${BUILD_VERSION}
+#define VERSION_MAJOR     ${V1:-0}
+#define VERSION_MINOR     ${V2:-0}
+#define VERSION_REVISION  ${V3:-0}
+#define VERSION_BUILD     ${V4:-0}
+EOF
+cat version.h
 
 build() {
   local address_model="$1"
@@ -87,10 +137,10 @@ build() {
 
   echo "== Boost ${address_model}-bit"
   (
-    cd boost_1_84_0
+    cd boost_1_92_0
     ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi \
       runtime-link=static release stage \
-      --with-regex --with-date_time --with-filesystem \
+      --with-regex --with-filesystem \
       "address-model=${address_model}"
   )
 
