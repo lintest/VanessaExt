@@ -10,7 +10,9 @@ name: build
 # вытягивает AppVeyor.
 on:
   push:
-    branches: [develop, master]
+    # ci/gha-port — временно, до создания PR: иначе рабочую ветку нечем
+    # прогнать (workflow_dispatch и PR недоступны токену на этом этапе).
+    branches: [develop, master, ci/gha-port]
   pull_request:
   workflow_dispatch:
 
