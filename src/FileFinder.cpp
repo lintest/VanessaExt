@@ -30,7 +30,10 @@ bool FileFinder::search(const std::wstring& path)
 #else
 	std::wifstream wif(WC2MB(path));
 #endif
-	static std::locale locale_ru = std::locale("ru_RU.UTF-8");
+	// locale_ru — безопасный глобальный (см. MakeLocaleRu в AddInNative.cpp):
+	// ru_RU.UTF-8, иначе "", иначе classic. Жёсткий std::locale("ru_RU.UTF-8")
+	// бросал std::runtime_error там, где локали нет (ubuntu-раннер CI), и
+	// НайтиФайлы возвращал Undefined вместо JSON.
 	wif.imbue(std::locale(std::locale(), new std::codecvt_utf8<wchar_t>));
 	const size_t text_len = m_text.length();
 	const size_t buf_size = 8192;

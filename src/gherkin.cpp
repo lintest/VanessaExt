@@ -11,7 +11,11 @@
 template<typename T>
 static bool comparei(const T& a, const T& b)
 {
-	static const std::locale locale_ru("ru_RU.UTF-8");
+	// locale_ru объявлен в stdafx.h и инициализируется безопасно (см.
+	// MakeLocaleRu в AddInNative.cpp): ru_RU.UTF-8, иначе "", иначе classic.
+	// Жёсткий std::locale("ru_RU.UTF-8") здесь бросал std::runtime_error на
+	// системах без этой локали (например, ubuntu-раннер CI), из-за чего весь
+	// разбор сценария падал с Undefined вместо JSON.
 	return boost::iequals(a, b, locale_ru);
 }
 
