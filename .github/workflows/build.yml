@@ -783,7 +783,6 @@ jobs:
   # Контур OneScript: та же компонента, но без платформы 1С и без GUI.
   # Нужен только нативный мост ScriptEngine.NativeApi, поэтому прогон идёт
   # на обычном раннере. Подробности — tests/oscript/runner.os.
-  # continue-on-error — временно, до первого зелёного прогона.
   oscript-linux:
     needs: linux
     runs-on: ubuntu-latest
@@ -828,7 +827,6 @@ jobs:
           oscript tests/oscript/probe.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
 
       - name: Прогон автотестов
-        continue-on-error: true
         run: |
           set -e
           unzip -o -q linux-addin/AddIn.zip -d libs
@@ -879,7 +877,6 @@ jobs:
           oscript 'tests/oscript/probe.os' "--библиотека=$($library.FullName)"
 
       - name: Прогон автотестов
-        continue-on-error: true
         shell: pwsh
         run: |
           $zip = Get-ChildItem artifacts -Recurse -Filter AddIn.zip | Select-Object -First 1
