@@ -176,14 +176,17 @@ static void EscapeRegex(std::string& regex)
 	boost::replace_all(regex, "(", "\\(");
 	boost::replace_all(regex, ")", "\\)");
 	boost::replace_all(regex, "{", "\\{");
-	boost::replace_all(regex, "{", "\\}");
+	boost::replace_all(regex, "}", "\\}");
 	boost::replace_all(regex, "[", "\\[");
 	boost::replace_all(regex, "]", "\\]");
 	boost::replace_all(regex, "+", "\\+");
 	boost::replace_all(regex, "?", "\\?");
+	boost::replace_all(regex, "*", "\\*");
 	boost::replace_all(regex, "/", "\\/");
 
-	// Convert chars '*?' back to their regex equivalents
+	// Convert chars '*?' back to their regex equivalents. Символ '*' сначала
+	// экранируется в "\*" (см. выше), иначе здесь нечего было бы заменять,
+	// и маска вида "*.*" превращалась бы в невалидный regex "*\.*".
 	boost::replace_all(regex, "\\?", ".");
 	boost::replace_all(regex, "\\*", ".*");
 }
