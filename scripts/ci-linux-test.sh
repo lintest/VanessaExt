@@ -135,14 +135,10 @@ export WEBKIT_DISABLE_COMPOSITING_MODE=1
 export GDK_BACKEND=x11
 
 # --- 3a. Защита от опасных действий --------------------------------------
-# Ничего не настраиваем: диалог «Разрешить открывать данный файл?» снимается
-# программно при загрузке обработки — форма ОткрытьТестируемуОбработку создаёт
-# её через ВнешниеОбработки.Создать с ОписаниеЗащитыОтОпасныхДействий
-# (ПредупреждатьОбОпасныхДействиях = Ложь), поэтому подтверждать нечего и
-# conf.cfg с DisableUnsafeActionProtection не нужен.
-# Трогать conf.cfg нельзя: запись в /opt/1cv8t/conf/conf.cfg роняла
-# LoadConfigFromFiles — платформа не принимала конфигурацию ещё до запуска
-# клиента (прогон 41500778578 упал на шаге «База и .epf»).
+# Диалог «Предупреждение безопасности» снимается параметром conf.cfg; правка
+# делается ниже, в разделе 6, — уже после шагов конфигуратора. Здесь только
+# напоминание: до конфигуратора conf.cfg не трогаем, иначе платформа не
+# принимает конфигурацию (прогон 41500778578 упал на шаге «База и .epf»).
 
 # --- 4. Макеты внешней обработки -----------------------------------------
 log "Макеты"
@@ -221,49 +217,19 @@ run_designer LoadExternalDataProcessor "${bin}" DESIGNER "/F${DB}" \
 	/Out example.log /DisableStartupDialogs /DisableStartupMessages
 [ -f "${PROJECT}.epf" ] || fail "${PROJECT}.epf не создан"
 
-# --- 5a. Пользователь информационной базы ---------------------------------
-# База создаётся «с пользователем»: администратор с пустым паролем и
-# выключенной защитой от опасных действий (ОбеспечитьПользователяИБ в форме
-# ОткрытьТестируемуОбработку). Пока в базе нет пользователей, сеанс анонимный,
-# и настройка защиты от опасных действий относится не к кому — диалог
-# «Предупреждение безопасности» при работе с внешними обработками остаётся.
-#
-# В том же сеансе, который должен пользоваться этим пользователем, его не
-# завести, поэтому это отдельный короткий запуск клиента: он создаёт
-# пользователя, пишет маркер user_ready.txt и завершает работу (режим setup).
-log "Пользователь ИБ"
-rm -f user_ready.txt setup.out setup.log
-set +e
-timeout -k 10 180 "${client}" ENTERPRISE /LRU "/F${DB}" \
-	/DisableStartupDialogs /DisableStartupMessages /Out setup.out \
-	/C "setup|${WORKDIR}/user_ready.txt" > setup.log 2>&1
-setup_rc=$?
-set -e
-log "  setup: rc=${setup_rc}"
-if [ -s setup.out ]; then tail -n 5 setup.out; fi
-
-# Пустой массив под set -u разворачивается в ничто (bash 4.4+), поэтому
-# необязательные ключи аутентификации собираем отдельно.
-# ЗаписьТекста.UTF8 пишет BOM, а с ним /N получает имя «\xEF\xBB\xBFАдминистратор»
-# и аутентификация падает. Срезаем BOM и CR, берём первую непустую строку.
-user_name=""
-if [ -f user_ready.txt ]; then
-	user_name=$(sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' user_ready.txt | head -n 1 | tr -d '[:space:]')
-fi
-
-auth_args=()
-if [ -n "${user_name}" ]; then
-	log "пользователь: ${user_name}"
-	auth_args=(/N "${user_name}" /P "")
-else
-	# Пользователь не создан — работаем как раньше, анонимным сеансом.
-	# Причина видна в ci-trace.log в строке «пользователь: ...».
-	echo "::warning::пользователь ИБ не создан, клиент запускается без /N"
-fi
-
 # --- 6. Приёмник результатов и прогон ------------------------------------
-# Форма AutotestRun читает app_port.txt и шлёт результаты в API AppVeyor.
-# На раннере API нет — поднимаем локальную заглушку, код 1С не меняем.
+# Сценарий повторяет AppVeyor (appveyor.yml, ветки master/develop), где он
+# стабильно работает:
+#
+#   1cv8ct ENTERPRISE /LRU /F <база> /Execute VanessaExt.epf /C install
+#   1cv8ct ENTERPRISE /LRU /F <база> /Execute VanessaExt.epf /C autotest
+#
+# Режим разбирает собственная форма Initialize обработки по ПараметрЗапуска.
+# Ни прослойки в конфигурации, ни пользователя ИБ, ни /N не нужно: сеанс
+# анонимный и имеет полные права, а компонента ставится из макета обработки.
+# Всё, что добавлялось сверх этого (форма-прослойка, ОбеспечитьПользователяИБ,
+# запуск формы из ПриНачалеРаботыСистемы), только добавляло зависания —
+# прогоны 51348903985 и 51354853521 вставали до открытия любой формы.
 log "Приёмник результатов тестов"
 rm -f app_port.txt success.txt
 python3 scripts/ci-appveyor-stub.py > stub.log 2>&1 &
@@ -272,6 +238,10 @@ stub_pid=$!
 cleanup() {
 	kill "${stub_pid}" 2>/dev/null || true
 	pkill -f 1cv8 2>/dev/null || true
+	# conf.cfg возвращаем в исходное состояние: правка нужна только этому прогону.
+	if [ "${CONF_RESTORE:-0}" = "1" ] && [ -f "${WORKDIR}/conf.cfg.orig" ]; then
+		sudo cp "${WORKDIR}/conf.cfg.orig" "${CONF_CFG}" 2>/dev/null || true
+	fi
 }
 trap cleanup EXIT
 
@@ -282,23 +252,6 @@ done
 [ -f app_port.txt ] || { cat stub.log; fail "приёмник не поднялся"; }
 log "порт приёмника: $(cat app_port.txt)"
 
-log "Автотест в тонком клиенте"
-set +e
-# Обработку НЕ передаём через /Execute: при /Execute платформа показывает
-# диалог «Предупреждение безопасности» ещё до открытия формы (в журнале
-# регистрации — _$Session$_.ExternalDataProcessorConnectError), и в
-# headless-сессии клиент встаёт на нём навсегда. Вместо этого форму открывает
-# прослойка конфигурации: она грузит .epf через ВнешниеОбработки.Создать с
-# отключёнными предупреждениями, поэтому диалога не возникает. /C идёт
-# последним: остаток командной строки 1С считает его значением, а режим
-# autotest доезжает до обработки параметром формы.
-# Формат значения /C: "<режим>|<абсолютный путь к .epf>". Путь абсолютный
-# обязателен: глобальной функции «текущий каталог» в платформе нет, а от
-# относительного имени Файл.Путь пуст — форма тестов тогда не знает, где искать
-# .so компоненты и куда писать success.txt (прогон 74: «каталог обработки:» пуст).
-client_args=(ENTERPRISE /LRU "/F${DB}" "${auth_args[@]}"
-	/DisableStartupDialogs /DisableStartupMessages /Out autotest.out
-	/C "autotest|${WORKDIR}/${PROJECT}.epf")
 # GTK/WebKit нужна сессионная шина D-Bus: без неё старт клиента может
 # зависнуть на инициализации, так и не создав главное окно.
 if command -v dbus-run-session >/dev/null 2>&1; then
@@ -307,15 +260,62 @@ else
 	log "предупреждение: dbus-run-session не найден, запускаю напрямую"
 	run_prefix=()
 fi
-# 480 с: полный набор тестов включает проверки управления окнами и на медленном
-# раннере не укладывается в пять минут, но 900 с ожидания бессмысленны — при
-# зависании клиент стоит до таймаута, а не «досчитывает».
-"${run_prefix[@]}" timeout -k 10 480 "${client}" "${client_args[@]}" > autotest.log 2>&1 &
+
+# «Предупреждение безопасности» — защита от опасных действий (8.3.23+): при
+# /Execute платформа показывает модальный диалог до открытия формы, и
+# headless-клиент стоит на нём до таймаута.
+# Командного ключа для этого в платформе нет: по её документации
+# (docs/ru/V8Update.htm, раздел «Безопасность работы системы») механизм
+# отключается свойством пользователя ИБ или параметром
+# DisableUnsafeActionProtection файла conf.cfg, а значение параметра —
+# регулярное выражение отбора информационных баз (на рабочих станциях
+# встречается ровно «DisableUnsafeActionProtection=.*»). На одноразовом
+# раннере «.*» безвредно.
+# Правку делаем после шагов конфигуратора: в прогоне 41500778578 запись в
+# conf.cfg уронила LoadConfigFromFiles ещё до старта клиента. Исходный файл
+# сохраняем и возвращаем в cleanup.
+CONF_CFG="/opt/1cv8t/conf/conf.cfg"
+CONF_RESTORE=0
+if [ -f "${CONF_CFG}" ]; then
+	cp "${CONF_CFG}" "${WORKDIR}/conf.cfg.orig"
+	CONF_RESTORE=1
+	if grep -q '^[[:space:]]*DisableUnsafeActionProtection=' "${CONF_CFG}"; then
+		log "conf.cfg уже содержит DisableUnsafeActionProtection"
+	else
+		echo 'DisableUnsafeActionProtection=.*' | sudo tee -a "${CONF_CFG}" >/dev/null \
+			|| fail "не удалось дописать ${CONF_CFG}"
+		log "в conf.cfg добавлен DisableUnsafeActionProtection=.*"
+	fi
+	grep -n 'DisableUnsafeActionProtection' "${CONF_CFG}" || true
+else
+	echo "::warning::${CONF_CFG} не найден, диалог защиты может остановить клиент"
+fi
+
+# Фаза install: платформа ставит компоненту в ExtCompT из макета обработки,
+# после чего клиент завершает работу сам. Некритична — форма тестов подключает
+# компоненту и без предустановки, поэтому её падение прогон не валит.
+log "install"
+set +e
+"${run_prefix[@]}" timeout -k 10 300 "${client}" ENTERPRISE /LRU "/F${DB}" \
+	/Execute "${PROJECT}.epf" /C install > install.log 2>&1
+install_rc=$?
+set -e
+log "  install: rc=${install_rc}"
+if [ "${install_rc}" -ne 0 ]; then
+	echo "::warning::фаза install завершилась с кодом ${install_rc}, продолжаю"
+fi
+
+log "Автотест в тонком клиенте"
+set +e
+# 600 с: набор включает проверки управления окнами и на медленном раннере не
+# укладывается в пять минут, но при зависании клиент стоит до таймаута.
+"${run_prefix[@]}" timeout -k 10 600 "${client}" ENTERPRISE /LRU "/F${DB}" \
+	/Execute "${PROJECT}.epf" /C autotest > autotest.log 2>&1 &
 client_pid=$!
 
-# Пока клиент работает, раз в 30 с печатаем дерево окон. Если он встал на
-# модальном диалоге (предупреждение о безопасности, выбор базы, ошибка
-# подключения), это видно сразу, а не через 15 минут по таймауту.
+# Пока клиент работает, раз в 30 с печатаем состояние: видно, идёт прогон или
+# клиент встал на модальном диалоге. Через две минуты снимаем стеки — по ним
+# понятно, на чём именно клиент стоит.
 waited=0
 while kill -0 "${client_pid}" 2>/dev/null; do
 	if [ -f success.txt ]; then
@@ -324,24 +324,13 @@ while kill -0 "${client_pid}" 2>/dev/null; do
 	sleep 10
 	waited=$((waited + 10))
 	if [ $((waited % 30)) -eq 0 ]; then
-		# Одна строка на итерацию: подробности печатаются один раз при падении.
-		# Иначе десять итераций по 60 строк вытесняют из лога шага сам дамп.
 		windows=$(xwininfo -root -tree 2>/dev/null | wc -l)
 		cpu=$(ps -o pcpu= -C "$(basename "${client}")" 2>/dev/null | tr -d ' ' | head -n 1)
-		log "ожидание ${waited} с: строк в дереве окон ${windows}, cpu ${cpu:-?}, autotest.out $(wc -c < autotest.out 2>/dev/null || echo 0) байт, trace: $(tail -n 1 trace.log 2>/dev/null || echo нет)"
-		# ci-trace.log: прогресс прослойки (показываем при каждом опросе если изменился)
-		if [ -f /tmp/ci-trace.log ]; then
-			log "ci-trace.log (хвост): $(tail -n 3 /tmp/ci-trace.log | tr '\n' ' ')"
-		fi
+		log "ожидание ${waited} с: строк в дереве окон ${windows}, cpu ${cpu:-?}, autotest.log $(wc -c < autotest.log 2>/dev/null || echo 0) байт"
 	fi
-	# Через две минуты клиент уже точно должен был открыть форму и подключить
-	# компоненту. Если он всё ещё жив, снимаем стеки всех потоков: без этого
-	# видно только «висит», а не на чём именно (ожидание сервера, модальный
-	# диалог, блокировка внутри WebKit/GTK).
 	if [ "${waited}" -eq 120 ]; then
-		# pgrep -f ловит dbus-run-session: в его командной строке тоже есть
-		# "1cv8ct", и стек получался от обёртки (wait4), а не от клиента.
-		# Нужен точный матч по имени процесса.
+		# pgrep -x: pgrep -f ловит dbus-run-session, в чьей командной строке
+		# тоже есть «1cv8ct», и стек получался от обёртки, а не от клиента.
 		stack_pids=$(pgrep -x 1cv8ct || true)
 		if [ -z "${stack_pids}" ]; then
 			stack_pids=$(pgrep -x 1cv8 || true)
@@ -354,10 +343,6 @@ while kill -0 "${client_pid}" 2>/dev/null; do
 				sudo timeout 90 gdb -batch -p "${stack_pid}" \
 					-ex "thread apply all bt" >> client-stacks.txt 2>&1 || true
 			done
-			# В аннотацию GitHub влезает ~6000 символов, а полный дамп всех
-			# потоков его переполняет и обрезается ровно там, где начинается
-			# интересное. Печатаем главный поток (он и держит вызов
-			# ОткрытьФорму) и хвост дерева окон: в нём виден модальный диалог.
 			{
 				echo "клиент висит: главный поток и окна"
 				awk '/^Thread 1 \(/{f=1} f' client-stacks.txt | head -n 35 | cut -c1-180
@@ -376,20 +361,15 @@ log "код возврата клиента: ${rc}"
 
 if [ ! -f success.txt ]; then
 	# Сводка в аннотацию: логи шага и артефакты доступны только владельцу
-	# репозитория, а аннотации check-run отдаются публичным API. Без этого
-	# причина падения видна только владельцу, и разбор затягивается.
+	# репозитория, а аннотации check-run отдаются публичным API.
 	{
 		echo "linux-test: тесты не прошли (rc=${rc})"
 		echo "epf: $(ls -la "${PROJECT}.epf" 2>/dev/null | awk '{print $5" байт"}')"
-		echo "autotest.out: $(wc -c < autotest.out 2>/dev/null || echo 0) байт"
-		echo "--- ci-trace.log (прослойка) ---"
-		cat /tmp/ci-trace.log 2>/dev/null || echo 'нет ci-trace.log: ManagedApplicationModule не выполнился'
-		echo "--- trace.log ---"
-		cat trace.log 2>/dev/null || echo 'нет trace.log: форма AutotestRun не открывалась'
+		echo "install: rc=$(cat install.log >/dev/null 2>&1 && echo см. install.log)"
 		echo "--- autotest.log (хвост) ---"
-		tail -n 15 autotest.log 2>/dev/null || echo пусто
-		echo "--- autotest.out ---"
-		tail -n 15 autotest.out 2>/dev/null || echo пусто
+		tail -n 30 autotest.log 2>/dev/null || echo пусто
+		echo "--- install.log (хвост) ---"
+		tail -n 15 install.log 2>/dev/null || echo пусто
 		echo "--- логи платформы (хвост) ---"
 		find "${HOME}/.1cv8t/1C/1cv8t/logs" -name '*.log' -type f 2>/dev/null |
 			while read -r f; do tail -n 12 "$f"; done | tail -n 30 || echo пусто
@@ -397,58 +377,20 @@ if [ ! -f success.txt ]; then
 		grep -E 'not found' addin-ldd.txt 2>/dev/null || echo нет
 		echo "--- registry.xml ---"
 		head -c 200 "${HOME}/.1cv8t/1C/1cv8t/ExtCompT/registry.xml" 2>/dev/null || echo нет
+		echo "--- отчёт приёмника ---"
+		cat tests-report.log 2>/dev/null || echo 'нет tests-report.log'
 	} > ci-failure-report.txt 2>&1
 	annotate error "$(cat ci-failure-report.txt)"
 	echo '--- сводка для аннотации ---'
 	cat ci-failure-report.txt
-	echo "--- код возврата клиента: ${rc} (124 = сработал timeout, значит завис) ---"
-	echo '--- размеры логов ---'
-	wc -c autotest.log autotest.out 2>/dev/null || true
-	echo '--- начало вывода клиента ---'
-	head -n 40 autotest.log 2>/dev/null || true
-	echo '--- конец вывода клиента ---'
-	tail -n 60 autotest.log 2>/dev/null || true
-	echo '--- autotest.out ---'
-	tail -n 20 autotest.out 2>/dev/null || true
-	echo '--- ci-trace.log (прослойка) ---'
-	cat /tmp/ci-trace.log 2>/dev/null || echo 'нет ci-trace.log'
-	echo '--- маркеры выполнения (trace.log) ---'
-	cat trace.log 2>/dev/null || echo 'нет trace.log'
-	# Лог самой платформы: клиент держит его открытым, но в консоль он не попадает.
-	# Копируем целиком в артефакты и печатаем хвосты.
-	mkdir -p platform-logs
-	cp -r "${HOME}"/.1cv8t/1C/1cv8t/logs/* platform-logs/ 2>/dev/null || true
-	echo '--- логи платформы ---'
-	find platform-logs -name '*.log' -type f 2>/dev/null | while read -r platform_log; do
-		echo "=== ${platform_log} ==="
-		tail -n 30 "${platform_log}" 2>/dev/null || true
-	done | head -n 200
-	echo '--- отчёт приёмника ---'
-	cat tests-report.log 2>/dev/null || echo 'нет tests-report.log'
-	echo '--- заглушка AppVeyor ---'
-	cat stub.log 2>/dev/null || true
-	echo "--- порт приёмника: $(cat app_port.txt 2>/dev/null || echo нет) ---"
-	echo '--- база и обработка ---'
-	ls -la "${DB}" 2>/dev/null | head -n 10 || true
-	ls -la "${PROJECT}.epf" 2>/dev/null || true
-	# Дерево окон целиком: в нём 200+ строк, и именно в хвосте (а не в первых
-	# строках) виден модальный диалог, на котором клиент встал.
 	echo '--- окна X (полное дерево) ---'
 	xwininfo -root -tree 2>/dev/null || true
-	echo '--- домашний каталог 1С ---'
-	find "${HOME}/.1cv8t" -maxdepth 4 2>/dev/null | head -n 50 || true
-	# ExtCompT/registry.xml — реестр внешних компонент: видно, дошла ли платформа
-	# до установки компоненты из макета и что она про неё записала.
-	echo '--- реестр внешних компонент ---'
-	cat "${HOME}/.1cv8t/1C/1cv8t/ExtCompT/registry.xml" 2>/dev/null || echo 'нет registry.xml'
 	echo '--- example.log (сборка .epf) ---'
 	cat example.log 2>/dev/null || echo 'нет example.log'
-	echo '--- журнал регистрации базы (текстовые строки) ---'
-	for lgf in "${DB}"/1Cv8Log/*.lgp "${DB}"/1Cv8Log/*.lgf; do
-		[ -f "${lgf}" ] || continue
-		echo "=== ${lgf} ==="
-		strings "${lgf}" 2>/dev/null | tail -n 40 || true
-	done
+	# Логи платформы копируем в артефакты: клиент держит их открытыми, в консоль
+	# они не попадают.
+	mkdir -p platform-logs
+	cp -r "${HOME}"/.1cv8t/1C/1cv8t/logs/* platform-logs/ 2>/dev/null || true
 	fail "автотест не дошёл до конца: success.txt не создан"
 fi
 
