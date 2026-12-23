@@ -99,9 +99,14 @@ jobs:
       # сборки в контейнере и кэшируется). Собираются ВСЕ тестовые цели, а не
       # только ProcessUtilsTest, и шаг блокирующий: провал теста валит билд.
       # JUnit-файл ctest отдаёт сам, сводку строит scripts/ci-tests-report.py.
+      # bin32/bin64 принадлежат root: их создаёт контейнерная сборка (ubuntu:18.04,
+      # docker run от root), а LIBRARY_OUTPUT_PATH в CMakeLists.txt указывает
+      # именно туда — без возврата прав `ar` падает на libclip.a с
+      # «could not create temporary file whilst writing archive: Permission denied».
       - name: Юнит-тесты C++
         run: |
           set -e
+          sudo chown -R "$(id -u):$(id -g)" bin32 bin64 2>/dev/null || true
           cmake --version
           cmake -S . -B build-tests \
             -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
