@@ -51,8 +51,14 @@ cd VanessaExt
   собирает `.epf`, прогоняет автотест в тонком клиенте и на `master` создаёт
   черновик релиза.
 
-В job **linux** также прогоняются C++ юнит-тесты (`ProcessUtilsTest` через
-ctest, см. раздел ниже).
+В job **linux** также прогоняются C++ юнит-тесты через ctest
+(`ProcessUtilsTest`, `RegExpTest`), в job **windows** к ним добавляется
+`IsolatedDesktopTest`. Тестовые шаги блокирующие: провал любого теста валит
+прогон, как и провал автотестов в клиенте 1С. По-тестовая картина видна в
+сводке прогона (таблица «тест / исход / длительность», как вкладка Tests в
+AppVeyor), а JUnit XML (`ctest-junit.xml`, `junit-1c-*.xml`) выгружается
+артефактами — его понимают любые CI-просмотрщики. Отчёты строит
+`scripts/ci-tests-report.py`.
 
 Платформа для Linux-прогона берётся из ветки `platform-linux` репозитория
 `lintest/tools1c`; каталог `~/1c/dist` кэшируется по SHA этой ветки. Образ
@@ -118,18 +124,31 @@ python3 tools/check_abi_baseline.py --glibc 2.27 --glibcxx 3.4.25 \
 ужесточить или ослабить, например для сборки под более старый дистрибутив:
 `--glibc 2.17 --glibcxx 3.4.19`.
 
-Для сборки и запуска тестов ядра процессов:
+Для сборки и запуска C++ юнит-тестов:
 ```bash
 cmake -S . -B build \
-  -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=OFF \
+  -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
   -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
-cmake --build build --target ProcessUtilsTest
-ctest --test-dir build --output-on-failure
+cmake --build build
+ctest --test-dir build --output-junit junit.xml --output-on-failure
 ```
-Тестовый таргет `ProcessUtilsTest` собирает только `src/ProcessUtils.cpp`
-и не требует X11/OpenCV/Boost. Артефакт теста пишется в `build/tests`,
-а не в исходное дерево. Для сборки всей библиотеки используйте `./build.sh`
-или обычный `cmake --build build` с установленными зависимостями.
+`WITH_BOOST=ON` нужен для `RegExpTest`: он собирает `src/RegExpEngine.cpp`
+с `USE_BOOST`. `ProcessUtilsTest` собирает только `src/ProcessUtils.cpp` и
+не требует X11/OpenCV/libgit2. `IsolatedDesktopTest` объявлен только под
+WIN32 и запускает `notepad.exe` на изолированном рабочем столе — на Linux
+его в наборе нет. Без Boost можно собрать только `ProcessUtilsTest`:
+`cmake --build build --target ProcessUtilsTest`. Артефакты тестов пишутся
+в `build/tests`, а не в исходное дерево. Для сборки всей библиотеки
+используйте `./build.sh` или обычный `cmake --build build` с
+установленными зависимостями.
+
+Сводку по тестам и JUnit-отчёт для CI можно построить вручную:
+```bash
+python3 scripts/ci-tests-report.py --format junit --input junit.xml \
+  --summary tests-summary.md --title "C++ юнит-тесты"
+python3 scripts/ci-tests-report.py --format appveyor --input tests-report.json \
+  --junit junit-1c.xml --summary tests-summary.md --title "Автотесты 1С"
+```
 
 Сборка библотеки [**boost**](https://www.boost.org/doc/libs/1_72_0/more/getting_started/windows.html#prepare-to-use-a-boost-library-binary) для Windows
 ```Batchfile

@@ -92,23 +92,45 @@ jobs:
             uuid-dev libpng-dev zlib1g-dev \
             libx11-dev libxtst-dev libxrandr-dev
 
-      # Юнит-тесты ядра процессов. OpenCV/Boost/libgit2 не нужны, поэтому идут
-      # секунды, см. Docs/BuildLibrary.md.
+      # Юнит-тесты C++. WITH_BOOST=ON обязателен: RegExpTest собирается
+      # только при наличии boost (в job'е linux он уже лежит в workspace после
+      # сборки в контейнере и кэшируется). Собираются ВСЕ тестовые цели, а не
+      # только ProcessUtilsTest, и шаг блокирующий: провал теста валит билд.
+      # JUnit-файл ctest отдаёт сам, сводку строит scripts/ci-tests-report.py.
       - name: Юнит-тесты C++
-        continue-on-error: true
         run: |
           set -e
           cmake --version
           cmake -S . -B build-tests \
-            -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=OFF \
+            -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
             -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON || {
               echo "::error::конфигурирование CMake упало"
               cat build-tests/CMakeFiles/CMakeError.log 2>/dev/null || true
               tail -n 50 build-tests/CMakeFiles/CMakeOutput.log 2>/dev/null || true
               exit 1
             }
-          cmake --build build-tests --target ProcessUtilsTest
-          ctest --test-dir build-tests --output-on-failure
+          cmake --build build-tests --parallel 2
+          ctest --test-dir build-tests --timeout 180 \
+            --output-junit ctest-junit.xml --output-on-failure
+
+      - name: Сводка юнит-тестов
+        if: always()
+        run: |
+          python3 scripts/ci-tests-report.py --format junit --input ctest-junit.xml \
+            --summary ctest-summary.md --title 'C++ юнит-тесты (Linux)'
+          if [ -f ctest-summary.md ]; then
+            cat ctest-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Выгрузка отчёта юнит-тестов
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-linux
+          if-no-files-found: warn
+          path: |
+            ctest-junit.xml
+            ctest-summary.md
 
       # Имена — как в manifest.xml: суффикс версии стоит ПЕРЕД расширением
       # (VanessaExtLin32_1-3-9-25.so). Раньше файлы переименовывались в
@@ -253,30 +275,35 @@ jobs:
           path: ~/1c/dist
           key: p1c-linux-${{ steps.platform.outputs.sha }}
 
-      # continue-on-error — по той же причине, что у GUI-автотеста в job'е
-      # windows: пока не подтверждён зелёный прогон, шаг не должен красить билд
-      # артефактов. История: клиент зависал внутри
-      # НачатьПодключениеВнешнейКомпоненты (rc=124, реестр ExtCompT/registry.xml
-      # пустой, оповещение не вызывалось), потому что признак Linux определялся
-      # по /proc/self/status и молча возвращал Ложь — прогон уходил в
-      # асинхронную Windows-ветку. Теперь признак берётся из ТипПлатформы, а под
-      # Linux библиотека подключается синхронно по прямому пути к .so (установка
-      # из бандла не нужна). conf.cfg с DisableUnsafeActionProtection не
-      # используется: защиту снимает сама обработка через
-      # ОписаниеЗащитыОтОпасныхДействий при ВнешниеОбработки.Создать.
-      # Факт и диагностика не теряются: см. шаг «Итог автотеста» (аннотация +
-      # сводка прогона) и артефакт linux-autotest.
+      # Шаг блокирующий: если клиент не дошёл до success.txt, прогон красный.
+      # Раньше стоял continue-on-error, и «зелёная» сборка ничего не говорила
+      # о тестах. История зависания (признак Linux по /proc/self/status молча
+      # возвращал Ложь, прогон уходил в асинхронную Windows-ветку) закрыта:
+      # теперь признак берётся из ТипПлатформы, а .so подключается синхронно по
+      # прямому пути. Диагностика при падении — в аннотации, сводке прогона и
+      # артефакте linux-autotest.
       - name: Автотесты в клиенте 1С
         id: autotest
-        continue-on-error: true
         env:
           KEY_1CV8T: ${{ secrets.KEY_1CV8T }}
           ADDIN_ZIP: ${{ github.workspace }}/linux-addin/AddIn.zip
         run: bash scripts/ci-linux-test.sh
 
-      # Без этого шага «зелёный» прогон скрывал бы, что GUI-тесты не дошли до
-      # конца: сводка прогона и предупреждение в аннотациях делают исход
-      # явным, не роняя билд.
+      # По-тестовый отчёт: JUnit XML (его понимают любые CI-просмотрщики) и
+      # таблица «тест / исход / длительность» в сводку прогона — как вкладка
+      # Tests в AppVeyor. if: always(), потому что отчёт нужен и при падении.
+      - name: Отчёт по тестам
+        if: always()
+        run: |
+          python3 scripts/ci-tests-report.py --format appveyor \
+            --input tests-report.json --junit junit-1c-linux.xml \
+            --summary tests-summary.md --title 'Автотесты 1С (Linux)'
+          if [ -f tests-summary.md ]; then
+            cat tests-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Исход тестов больше не «предупреждение»: провал валит прогон.
+      # Сводка пишется всегда, чтобы причина была видна и в красном билде.
       - name: Итог автотеста
         if: always()
         run: |
@@ -284,25 +311,19 @@ jobs:
           summary="$GITHUB_STEP_SUMMARY"
           echo '### Автотест в клиенте 1С (Linux)' >> "$summary"
           echo '' >> "$summary"
-          if [ "${{ steps.autotest.outcome }}" = "success" ]; then
-            echo 'тесты пройдены' >> "$summary"
-          else
-            echo "::warning::Автотест в клиенте 1С под Linux не завершился (исход: ${{ steps.autotest.outcome }}). Сборка и артефакты не затронуты; диагностика — в артефакте linux-autotest."
-            {
-              echo "**не завершён**, исход шага: \`${{ steps.autotest.outcome }}\`"
-              echo ''
-              echo 'Диагностика: артефакт `linux-autotest` — `trace.log`, `platform-logs/`, дерево X-окон в логе шага.'
-            } >> "$summary"
-          fi
           if [ -f trace.log ]; then
             {
-              echo ''
               echo 'Последние маркеры `trace.log`:'
               echo '```'
               tail -n 10 trace.log
               echo '```'
             } >> "$summary"
           fi
+          if [ "${{ steps.autotest.outcome }}" != "success" ]; then
+            echo "::error::Автотест в клиенте 1С под Linux не прошёл (исход: ${{ steps.autotest.outcome }}). Диагностика — в аннотации шага и артефакте linux-autotest."
+            exit 1
+          fi
+          echo 'тесты пройдены' >> "$summary"
 
       - name: Выгрузка артефактов
         if: always()
@@ -313,6 +334,8 @@ jobs:
           path: |
             tests-report.json
             tests-report.log
+            junit-1c-linux.xml
+            tests-summary.md
             autotest.log
             autotest.err.log
             autotest.out
@@ -347,20 +370,6 @@ jobs:
       - name: version.h и manifest.xml
         shell: cmd
         run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.linux.outputs.version }}
-
-      # Не-GUI проверка кода: тест ядра процессов собирается без X11/OpenCV/
-      # Boost/libgit2. Идёт до тяжёлых сборок, чтобы падать быстро.
-      # -C Release обязателен: на MSVC генератор многоконфигурационный.
-      - name: Юнит-тесты C++
-        continue-on-error: true
-        shell: cmd
-        run: |
-          cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=OFF -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
-          if errorlevel 1 exit /b 1
-          cmake --build build-tests --target ProcessUtilsTest --config Release
-          if errorlevel 1 exit /b 1
-          ctest --test-dir build-tests -C Release --output-on-failure
-          if errorlevel 1 exit /b 1
 
       # Собранные зависимости кэшируются целиком: Boost (заголовки + stage/lib
       # под обе разрядности), установленные деревья OpenCV, исходники
@@ -493,6 +502,42 @@ jobs:
           .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=64
           if errorlevel 1 exit /b 1
 
+      # Юнит-тесты C++ — после Boost: RegExpTest собирается только при
+      # WITH_BOOST=ON, а boost_1_92_0 приходит из кэша зависимостей или
+      # собирается шагом выше. Собираются ВСЕ тестовые цели, включая
+      # IsolatedDesktopTest (объявлена только под WIN32): явная цель
+      # ProcessUtilsTest раньше оставляла её без сборки и без прогона.
+      # -C Release обязателен: на MSVC генератор многоконфигурационный.
+      - name: Юнит-тесты C++
+        shell: cmd
+        run: |
+          cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build-tests --config Release
+          if errorlevel 1 exit /b 1
+          ctest --test-dir build-tests -C Release --timeout 180 --output-junit ctest-junit.xml --output-on-failure
+          if errorlevel 1 exit /b 1
+
+      - name: Сводка юнит-тестов
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format junit --input ctest-junit.xml `
+            --summary ctest-summary.md --title 'C++ юнит-тесты (Windows)'
+          if (Test-Path ctest-summary.md) {
+            Get-Content ctest-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Выгрузка отчёта юнит-тестов
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-windows
+          if-no-files-found: warn
+          path: |
+            ctest-junit.xml
+            ctest-summary.md
+
       - name: libgit2 и libssh2
         if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: cmd
@@ -573,14 +618,13 @@ jobs:
           }
           Write-Host "приёмник слушает порт $(Get-Content app_port.txt)"
 
-      # continue-on-error — временно, на время переезда: на хостинговом
-      # windows-раннере нет гарантированной интерактивной сессии, а клиенту 1С
-      # нужно окно. Шаг нужен, чтобы увидеть факт (стартовал ли клиент, сколько
-      # тестов прошло), не крася билд. После подтверждения — снять флаг.
-      # Релиз при этом всё равно не публикуется: см. условие по outcome ниже.
+      # Шаг блокирующий: провал тестов валит прогон, как в AppVeyor (там было
+      # if (!(Test-Path success.txt)) { throw }). На хостинговом windows-раннере
+      # нет гарантированной интерактивной сессии — это осознанный риск; резервный
+      # контур — AppVeyor (appveyor.yml). Диагностика при падении уходит в
+      # аннотацию шага, сводку прогона и артефакты.
       - name: Автотест 1С
         id: autotest
-        continue-on-error: true
         shell: pwsh
         timeout-minutes: 25
         run: |
@@ -715,6 +759,18 @@ jobs:
           Get-Content 'stub.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
           Get-Content 'tests-report.log' -ErrorAction SilentlyContinue
 
+      # По-тестовый отчёт: JUnit XML и таблица в сводку прогона, как вкладка
+      # Tests в AppVeyor. if: always() — отчёт нужен и при падении.
+      - name: Отчёт по тестам
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format appveyor --input tests-report.json `
+            --junit junit-1c-windows.xml --summary tests-summary.md --title 'Автотесты 1С (Windows)'
+          if (Test-Path tests-summary.md) {
+            Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
       # Артефакты раздельные, как в appveyor.yml (artifacts: AddIn.zip,
       # VanessaExt.epf, Debug.zip): из AppVeyor их скачивали по отдельности, и
       # один общий zip с ними внутри ломал привычный путь. Имена оставлены с
@@ -756,6 +812,8 @@ jobs:
           path: |
             tests-report.json
             tests-report.log
+            junit-1c-windows.xml
+            tests-summary.md
             stub.log
             autotest.log
             autotest.err.log
