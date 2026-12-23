@@ -27,9 +27,22 @@ static std::wstring FromUtf8(const std::string& text)
 }
 #endif //!_WINDOWS
 
+// Понижение регистра без зависимости от локали. Раньше образец понижался
+// через std::locale() (C), а содержимое файлов — через locale_ru (ru_RU).
+// Наборы символов не совпадали: в C-локали кириллица не понижается, поэтому
+// поиск без учёта регистра не находил ничего. Обрабатываем ASCII и кириллицу
+// вручную — одинаково с обеих сторон на любой платформе.
+static wchar_t lowerChar(wchar_t c)
+{
+	if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + 32);
+	if (c >= L'\u0410' && c <= L'\u042F') return static_cast<wchar_t>(c + 32);
+	if (c == L'\u0401') return L'\u0451';
+	return c;
+}
+
 static void wstr_tolower(std::wstring& text)
 {
-	std::use_facet<std::ctype<wchar_t> >(std::locale()).tolower(&text[0], &text[0] + text.size());
+	for (auto& c : text) c = lowerChar(c);
 }
 
 FileFinder::FileFinder(const std::wstring& text, bool ignoreCase, bool recurseDirs, bool includeDirs)
@@ -64,7 +77,9 @@ bool FileFinder::search(const std::wstring& path)
 		auto read = wif.gcount();
 		if (read == 0) return false;
 		wchar_t* end = buf + offset + read;
-		if (m_ignoreCase) std::use_facet<std::ctype<wchar_t> >(locale_ru).tolower(buf + offset, end);
+		if (m_ignoreCase) {
+			for (wchar_t* p = buf + offset; p != end; ++p) *p = lowerChar(*p);
+		}
 		auto it = std::search(buf, end, m_text.begin(), m_text.end());
 		if (it != end) return true;
 		offset = text_len;
