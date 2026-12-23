@@ -119,8 +119,11 @@ jobs:
             }
           cmake --build build-tests --parallel 2 \
             --target ProcessUtilsTest RegExpTest
+          # --output-junit с относительным путём ctest пишет файл ВНУТРЬ
+          # --test-dir (build-tests/ctest-junit.xml), и в корне workspace его
+          # нет — нужен абсолютный путь.
           ctest --test-dir build-tests --timeout 180 \
-            --output-junit ctest-junit.xml --output-on-failure
+            --output-junit "$GITHUB_WORKSPACE/ctest-junit.xml" --output-on-failure
 
       - name: Сводка юнит-тестов
         if: always()
@@ -524,7 +527,9 @@ jobs:
           if errorlevel 1 exit /b 1
           cmake --build build-tests --config Release --target ProcessUtilsTest RegExpTest IsolatedDesktopTest
           if errorlevel 1 exit /b 1
-          ctest --test-dir build-tests -C Release --timeout 180 --output-junit ctest-junit.xml --output-on-failure
+          rem --output-junit с относительным путём ctest пишет файл ВНУТРЬ --test-dir,
+          rem поэтому путь абсолютный — иначе файла нет в корне workspace.
+          ctest --test-dir build-tests -C Release --timeout 180 --output-junit "%GITHUB_WORKSPACE%\ctest-junit.xml" --output-on-failure
           if errorlevel 1 exit /b 1
 
       - name: Сводка юнит-тестов

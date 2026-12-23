@@ -187,7 +187,6 @@
 		</Properties>
 		<ChildObjects>
 			<Language>Russian</Language>
-			<CommonModule>ОткрытиеТестируемойОбработки</CommonModule>
 			<Role>Administrator</Role>
 			<Constant>ТестируемаяОбработка</Constant>
 			<Constant>ТестируемаяБиблиотека</Constant>
