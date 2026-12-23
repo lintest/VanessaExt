@@ -10,7 +10,7 @@ name: build
 # вытягивает AppVeyor.
 on:
   push:
-    branches: [develop, master, ci/gha-port]
+    branches: [develop, master]
   pull_request:
   workflow_dispatch:
 
