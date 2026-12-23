@@ -612,6 +612,45 @@ jobs:
           if errorlevel 1 exit /b 1
           dir /b %PROJECT_NAME%.epf
 
+      # База создаётся «с пользователем»: администратор с пустым паролем и
+      # выключенной защитой от опасных действий. Пока в базе нет пользователей,
+      # сеанс анонимный и защита от опасных действий ни к кому не относится —
+      # тогда остаётся диалог «Предупреждение безопасности» при работе с внешними
+      # обработками. Пользователя заводит отдельный короткий сеанс (режим setup),
+      # имя возвращается через user_ready.txt.
+      - name: Пользователь ИБ
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $exe = Join-Path $PWD 'bin\1cv8ct.exe'
+          $base = Join-Path $PWD 'database'
+          $marker = Join-Path $PWD 'user_ready.txt'
+          Remove-Item 'user_ready.txt','setup.out','setup.log' -Force -ErrorAction SilentlyContinue
+          $setup = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
+              '/DisableStartupDialogs', '/DisableStartupMessages',
+              '/Out', 'setup.out', '/C', "setup|$marker")
+          if (-not $setup.WaitForExit(180000)) {
+            Write-Host '::warning::setup не завершился за 3 минуты'
+            $setup.Kill()
+          }
+          else {
+            Write-Host "setup: код возврата $($setup.ExitCode)"
+          }
+          Get-Content 'setup.out' -ErrorAction SilentlyContinue
+          if (Test-Path 'user_ready.txt') {
+            # ЗаписьТекста.UTF8 пишет BOM — срезаем его, иначе /N получит имя
+            # с невидимым префиксом и аутентификация упадёт.
+            $user = (Get-Content 'user_ready.txt' -Raw).Trim().TrimStart([char]0xFEFF)
+            if ($user) {
+              "USER_NAME=$user" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "пользователь ИБ: $user"
+            }
+          }
+          if (-not $env:USER_NAME) {
+            Write-Host '::warning::пользователь ИБ не создан, клиент запускается без /N'
+          }
+
       # Форма Example/Forms/AutotestRun при открытии читает app_port.txt и шлёт
       # результаты в API AppVeyor (протокол публикации остался прежним).
       # На раннере GitHub API нет — поднимаем локальный приёмник и отдаём его
@@ -649,6 +688,11 @@ jobs:
           # форма тестов тогда не знает, где искать компоненту и куда писать
           # success.txt (прогон 74: «каталог обработки:» пуст).
           $epf = Join-Path $PWD 'VanessaExt.epf'
+          # Если пользователь заведён шагом «Пользователь ИБ» — входим от его
+          # имени: тогда настройка «Защита от опасных действий» применяется
+          # именно к этому пользователю.
+          $auth = @()
+          if ($env:USER_NAME) { $auth = @('/N', $env:USER_NAME, '/P', '') }
 
           # /Execute не используется: при нём платформа показывает модальный
           # диалог «Предупреждение безопасности» до открытия формы (в журнале
@@ -663,9 +707,9 @@ jobs:
           # Фаза install: предустановка компоненты в ExtCompT. Не критична —
           # AutotestRun подключает компоненту и сама.
           $install = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
+            -ArgumentList (@('ENTERPRISE', '/LRU', '/F', $base) + $auth + @(
               '/DisableStartupDialogs', '/DisableStartupMessages',
-              '/Out', 'autotest-install.out', '/C', "install|$epf")
+              '/Out', 'autotest-install.out', '/C', "install|$epf"))
           if (-not $install.WaitForExit(180000)) {
             Write-Host '::warning::фаза install не завершилась за 3 минуты, продолжаю без предустановки'
             Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -682,9 +726,9 @@ jobs:
           # Тот же запуск без редиректов: у 1cv8ct.exe нет stdout, а открытый
           # pipe не даёт Start-Process увидеть завершение процесса.
           $client = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
+            -ArgumentList (@('ENTERPRISE', '/LRU', '/F', $base) + $auth + @(
               '/DisableStartupDialogs', '/DisableStartupMessages',
-              '/Out', 'autotest.out', '/C', "autotest|$epf")
+              '/Out', 'autotest.out', '/C', "autotest|$epf"))
 
           # Ожидание с диагностикой: молчаливый WaitForExit(600000) не даёт
           # понять, что происходит, пока клиент висит. Раз в 30 с печатаем

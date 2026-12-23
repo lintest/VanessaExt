@@ -221,6 +221,46 @@ run_designer LoadExternalDataProcessor "${bin}" DESIGNER "/F${DB}" \
 	/Out example.log /DisableStartupDialogs /DisableStartupMessages
 [ -f "${PROJECT}.epf" ] || fail "${PROJECT}.epf не создан"
 
+# --- 5a. Пользователь информационной базы ---------------------------------
+# База создаётся «с пользователем»: администратор с пустым паролем и
+# выключенной защитой от опасных действий (ОбеспечитьПользователяИБ в форме
+# ОткрытьТестируемуОбработку). Пока в базе нет пользователей, сеанс анонимный,
+# и настройка защиты от опасных действий относится не к кому — диалог
+# «Предупреждение безопасности» при работе с внешними обработками остаётся.
+#
+# В том же сеансе, который должен пользоваться этим пользователем, его не
+# завести, поэтому это отдельный короткий запуск клиента: он создаёт
+# пользователя, пишет маркер user_ready.txt и завершает работу (режим setup).
+log "Пользователь ИБ"
+rm -f user_ready.txt setup.out setup.log
+set +e
+timeout -k 10 180 "${client}" ENTERPRISE /LRU "/F${DB}" \
+	/DisableStartupDialogs /DisableStartupMessages /Out setup.out \
+	/C "setup|${WORKDIR}/user_ready.txt" > setup.log 2>&1
+setup_rc=$?
+set -e
+log "  setup: rc=${setup_rc}"
+if [ -s setup.out ]; then tail -n 5 setup.out; fi
+
+# Пустой массив под set -u разворачивается в ничто (bash 4.4+), поэтому
+# необязательные ключи аутентификации собираем отдельно.
+# ЗаписьТекста.UTF8 пишет BOM, а с ним /N получает имя «\xEF\xBB\xBFАдминистратор»
+# и аутентификация падает. Срезаем BOM и CR, берём первую непустую строку.
+user_name=""
+if [ -f user_ready.txt ]; then
+	user_name=$(sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' user_ready.txt | head -n 1 | tr -d '[:space:]')
+fi
+
+auth_args=()
+if [ -n "${user_name}" ]; then
+	log "пользователь: ${user_name}"
+	auth_args=(/N "${user_name}" /P "")
+else
+	# Пользователь не создан — работаем как раньше, анонимным сеансом.
+	# Причина видна в ci-trace.log в строке «пользователь: ...».
+	echo "::warning::пользователь ИБ не создан, клиент запускается без /N"
+fi
+
 # --- 6. Приёмник результатов и прогон ------------------------------------
 # Форма AutotestRun читает app_port.txt и шлёт результаты в API AppVeyor.
 # На раннере API нет — поднимаем локальную заглушку, код 1С не меняем.
@@ -256,7 +296,7 @@ set +e
 # обязателен: глобальной функции «текущий каталог» в платформе нет, а от
 # относительного имени Файл.Путь пуст — форма тестов тогда не знает, где искать
 # .so компоненты и куда писать success.txt (прогон 74: «каталог обработки:» пуст).
-client_args=(ENTERPRISE /LRU "/F${DB}"
+client_args=(ENTERPRISE /LRU "/F${DB}" "${auth_args[@]}"
 	/DisableStartupDialogs /DisableStartupMessages /Out autotest.out
 	/C "autotest|${WORKDIR}/${PROJECT}.epf")
 # GTK/WebKit нужна сессионная шина D-Bus: без неё старт клиента может
