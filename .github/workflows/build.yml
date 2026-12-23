@@ -96,17 +96,18 @@ jobs:
 
       # Юнит-тесты C++. WITH_BOOST=ON обязателен: RegExpTest собирается
       # только при наличии boost (в job'е linux он уже лежит в workspace после
-      # сборки в контейнере и кэшируется). Собираются ВСЕ тестовые цели, а не
-      # только ProcessUtilsTest, и шаг блокирующий: провал теста валит билд.
-      # JUnit-файл ctest отдаёт сам, сводку строит scripts/ci-tests-report.py.
-      # bin32/bin64 принадлежат root: их создаёт контейнерная сборка (ubuntu:18.04,
-      # docker run от root), а LIBRARY_OUTPUT_PATH в CMakeLists.txt указывает
-      # именно туда — без возврата прав `ar` падает на libclip.a с
-      # «could not create temporary file whilst writing archive: Permission denied».
+      # сборки в контейнере и кэшируется). Шаг блокирующий: провал теста валит
+      # билд. JUnit-файл ctest отдаёт сам, сводку строит ci-tests-report.py.
+      #
+      # Собираем ТОЛЬКО тестовые цели. `cmake --build` без --target тянет все
+      # цели проекта, включая VanessaExt и clip: у них LIBRARY_OUTPUT_PATH =
+      # ${CMAKE_SOURCE_DIR}/bin64, то есть хостовая сборка (gcc 15, ubuntu-latest,
+      # -DWITH_GHERKIN=OFF) перезаписывала .so из контейнера ubuntu:18.04.
+      # В артефакт уходила компонента без GherkinParser — oscript и клиент 1С
+      # падали с «Type is not defined (...GherkinParser)» (прогон 51294291802).
       - name: Юнит-тесты C++
         run: |
           set -e
-          sudo chown -R "$(id -u):$(id -g)" bin32 bin64 2>/dev/null || true
           cmake --version
           cmake -S . -B build-tests \
             -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
@@ -116,7 +117,8 @@ jobs:
               tail -n 50 build-tests/CMakeFiles/CMakeOutput.log 2>/dev/null || true
               exit 1
             }
-          cmake --build build-tests --parallel 2
+          cmake --build build-tests --parallel 2 \
+            --target ProcessUtilsTest RegExpTest
           ctest --test-dir build-tests --timeout 180 \
             --output-junit ctest-junit.xml --output-on-failure
 
@@ -511,16 +513,16 @@ jobs:
 
       # Юнит-тесты C++ — после Boost: RegExpTest собирается только при
       # WITH_BOOST=ON, а boost_1_92_0 приходит из кэша зависимостей или
-      # собирается шагом выше. Собираются ВСЕ тестовые цели, включая
-      # IsolatedDesktopTest (объявлена только под WIN32): явная цель
-      # ProcessUtilsTest раньше оставляла её без сборки и без прогона.
+      # собирается шагом выше. Явно перечислены все тестовые цели, включая
+      # IsolatedDesktopTest (объявлена только под WIN32): без --target сборка
+      # тянет и саму компоненту, перезаписывая bin32/bin64.
       # -C Release обязателен: на MSVC генератор многоконфигурационный.
       - name: Юнит-тесты C++
         shell: cmd
         run: |
           cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
           if errorlevel 1 exit /b 1
-          cmake --build build-tests --config Release
+          cmake --build build-tests --config Release --target ProcessUtilsTest RegExpTest IsolatedDesktopTest
           if errorlevel 1 exit /b 1
           ctest --test-dir build-tests -C Release --timeout 180 --output-junit ctest-junit.xml --output-on-failure
           if errorlevel 1 exit /b 1
