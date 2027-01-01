@@ -990,6 +990,14 @@ jobs:
           ls -la libs
           oscript tests/oscript/runner.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
 
+      # GitFor1C в наборе Example/Forms/Autotests объявлен только для платформы
+      # 1С, поэтому здесь он проверяется отдельным сценарием (init → status →
+      # add → commit → info → find → close → open → history → checkout).
+      - name: Проверка GitFor1C
+        run: |
+          set -e
+          oscript tests/oscript/git.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
+
   oscript-windows:
     needs: windows
     # windows-джоба может упасть на GUI-автотесте, но AddIn.zip выгружается
@@ -1043,3 +1051,11 @@ jobs:
           $library = Get-ChildItem libs -Filter '*Win64*.dll' | Select-Object -First 1
           if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
           oscript 'tests/oscript/runner.os' "--библиотека=$($library.FullName)"
+
+      # GitFor1C вне платформы 1С — см. комментарий в oscript-linux.
+      - name: Проверка GitFor1C
+        shell: pwsh
+        run: |
+          $library = Get-ChildItem libs -Filter '*Win64*.dll' | Select-Object -First 1
+          if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
+          oscript 'tests/oscript/git.os' "--библиотека=$($library.FullName)"
