@@ -1,6 +1,6 @@
 ﻿# Упаковка артефактов VanessaExt в GitHub Actions.
 #
-# Повторяет то, что делает appveyor.ps1, но без обращения к AppVeyor API:
+# Повторяет прежний ручной сценарий упаковки, но без обращения к внешнему API:
 # Linux-библиотеки приходят не через api/buildjobs, а как артефакт job'а linux
 # (actions/download-artifact кладёт AddIn.zip в каталог linux-addin).
 #

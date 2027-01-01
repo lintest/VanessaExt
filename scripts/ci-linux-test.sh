@@ -349,7 +349,7 @@ run_designer LoadExternalDataProcessor "${bin}" DESIGNER "/F${DB}" \
 [ -f "${PROJECT}.epf" ] || fail "${PROJECT}.epf не создан"
 
 # --- 6. Приёмник результатов и прогон ------------------------------------
-# Сценарий повторяет AppVeyor (appveyor.yml, ветки master/develop), где он
+# Сценарий повторяет проверенный ручной прогон (ветки master/develop), где он
 # стабильно работает:
 #
 #   1cv8ct ENTERPRISE /LRU /F <база> /Execute VanessaExt.epf /C install
@@ -363,7 +363,7 @@ run_designer LoadExternalDataProcessor "${bin}" DESIGNER "/F${DB}" \
 # прогоны 51348903985 и 51354853521 вставали до открытия любой формы.
 log "Приёмник результатов тестов"
 rm -f app_port.txt success.txt
-python3 scripts/ci-appveyor-stub.py > stub.log 2>&1 &
+python3 scripts/ci-results-stub.py > stub.log 2>&1 &
 stub_pid=$!
 
 cleanup() {
@@ -625,7 +625,7 @@ fi
 #
 # С прямым подключением .so (addin_path.txt рядом с обработкой) установка не
 # нужна: файл грузится без разбора бандла и без записи в ExtCompT, а форма
-# AppVeyor берёт путь из addin_path.txt. Фаза при этом не просто лишняя, а
+# с результатами тестов берёт путь из addin_path.txt. Фаза при этом не просто лишняя, а
 # вредная: она поднимает асинхронное подключение из макета, которое под Linux
 # не вызывает оповещение вообще, и клиент стоит 300 с до таймаута (прогон r9:
 # install rc=124, пустой install.log, пустой registry.xml). Поэтому при прямом

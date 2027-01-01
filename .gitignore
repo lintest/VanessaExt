@@ -35,3 +35,9 @@ manifest.xml
 *.o
 *.d
 *.so
+/_local*
+/_ci_tmp/
+/.ci-art*/
+/libs/
+/load.out
+/out.txt

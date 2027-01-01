@@ -2,15 +2,16 @@
 # -*- coding: utf-8 -*-
 """По-тестовый отчёт VanessaExt для GitHub Actions.
 
-Зачем: в AppVeyor результаты видны во вкладке Tests (имя, исход, длительность),
-а в GitHub Actions раньше оставались только сырые артефакты. Скрипт собирает
+Зачем: без этого от прогона оставались бы только сырые артефакты. Скрипт собирает
 из машинного отчёта JUnit XML (его понимают любые CI-просмотрщики) и
 markdown-таблицу для GITHUB_STEP_SUMMARY — чтобы итог «30 из 30» был виден
-прямо на странице прогона, как в AppVeyor.
+прямо на странице прогона.
 
 Два источника:
-  * appveyor — tests-report.json, который пишет scripts/ci-appveyor-stub.py
-    во время прогона автотестов в клиенте 1С;
+  * appveyor — tests-report.json, который пишет scripts/ci-results-stub.py
+    во время прогона автотестов в клиенте 1С. Имя формата — по протоколу,
+    который реализует форма Example/Forms/AutotestRun (AppVeyor API); к CI
+    это отношения не имеет;
   * junit — файл, который создаёт `ctest --output-junit` для C++ юнит-тестов.
 
 Запуск:
@@ -66,7 +67,7 @@ def escape_markdown(text):
 def load_appveyor(path):
     """Прочитать tests-report.json и привести к общему виду.
 
-    Формат пишет scripts/ci-appveyor-stub.py:
+    Формат пишет scripts/ci-results-stub.py:
         {"tests": [{"testName", "outcome", "durationMilliseconds", ...}],
          "messages": [{"category", "message", "details"}]}
     """

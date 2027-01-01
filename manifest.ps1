@@ -1,7 +1,16 @@
 Param (
-    [string]$project = $env:APPVEYOR_PROJECT_NAME,
-    [string]$version = $env:APPVEYOR_BUILD_VERSION
+    [string]$project = $env:PROJECT_NAME,
+    [string]$version = $env:BUILD_VERSION
 )
+
+# Из GitHub Actions (.github/workflows/build.yml) вызывается с явными -project и
+# -version. Значения по умолчанию — для ручного запуска: проект берётся из
+# PROJECT_NAME, версия — из файла VERSION, дополненная до четырёх чисел.
+if (-not $project) { $project = 'VanessaExt' }
+if (-not $version) {
+    $version = (Get-Content (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
+    while (($version -split '\.').Count -lt 4) { $version += '.0' }
+}
 
 $postfix = '_' + $version -replace '\.','-'
 $v1,$v2,$v3,$v4 = $version.split('.')

@@ -55,8 +55,8 @@ cd VanessaExt
 (`ProcessUtilsTest`, `RegExpTest`), в job **windows** к ним добавляется
 `IsolatedDesktopTest`. Тестовые шаги блокирующие: провал любого теста валит
 прогон, как и провал автотестов в клиенте 1С. По-тестовая картина видна в
-сводке прогона (таблица «тест / исход / длительность», как вкладка Tests в
-AppVeyor), а JUnit XML (`ctest-junit.xml`, `junit-1c-*.xml`) выгружается
+сводке прогона (таблица «тест / исход / длительность»), а JUnit XML
+(`ctest-junit.xml`, `junit-1c-*.xml`) выгружается
 артефактами — его понимают любые CI-просмотрщики. Отчёты строит
 `scripts/ci-tests-report.py`.
 
@@ -88,15 +88,16 @@ AppVeyor), а JUnit XML (`ctest-junit.xml`, `junit-1c-*.xml`) выгружает
 `KEY_1CV8T` — пароль к архиву платформы в `lintest/tools1c`.
 
 Автотест запускает внешнюю обработку `Example/Forms/AppVeyor`, а та при открытии
-читает `app_port.txt` и отправляет результаты в API AppVeyor. В GitHub Actions
-API нет, поэтому на раннере поднимается локальный приёмник
-`scripts/ci-appveyor-stub.py`; он же пишет `tests-report.json` и
-`tests-report.log` в артефакты. Код 1С при этом не меняется.
+читает `app_port.txt` и отправляет результаты по протоколу AppVeyor API (так она
+написана, и код 1С при переносе CI не менялся). Внешнего API на раннере нет,
+поэтому поднимается локальный приёмник `scripts/ci-results-stub.py`; он же пишет
+`tests-report.json` и `tests-report.log` в артефакты.
 
-AppVeyor (`appveyor.yml`) сохранён как резервный контур: на хостинговом
-windows-раннере GitHub нет гарантированной интерактивной сессии, а клиенту 1С
-нужно окно. Черновики релизов AppVeyor больше не публикует — это делает только
-GitHub Actions.
+Единственный контур CI — GitHub Actions (`.github/workflows/build.yml`). Раньше
+параллельно работал AppVeyor (`appveyor.yml`), он удалён: его шаги перенесены в
+`build.yml`, а GUI-прогон в клиенте 1С на Windows выполняет job `windows`.
+Если эта джоба начнёт флакать из-за отсутствия интерактивной сессии на
+хостинговом раннере — правьте её шаги, а не возвращайте второй CI.
 
 ### Совместимость артефакта с дистрибутивами (ABI-базовая линия)
 
@@ -148,6 +149,8 @@ python3 scripts/ci-tests-report.py --format junit --input junit.xml \
   --summary tests-summary.md --title "C++ юнит-тесты"
 python3 scripts/ci-tests-report.py --format appveyor --input tests-report.json \
   --junit junit-1c.xml --summary tests-summary.md --title "Автотесты 1С"
+# --format appveyor — это имя формата данных (протокол публикации AppVeyor API),
+# а не ссылка на CI; входной файл пишет scripts/ci-results-stub.py
 ```
 
 Сборка библотеки [**boost**](https://www.boost.org/doc/libs/1_72_0/more/getting_started/windows.html#prepare-to-use-a-boost-library-binary) для Windows
@@ -243,7 +246,7 @@ oscript tests/oscript/runner.os --библиотека=bin64/VanessaExtLin64.so
 
 Что заведомо не проверяется в этом контуре: UIAutomation, виртуальные рабочие
 столы, увеличение экрана, визуализация, звук и прочий Windows-only функционал —
-он остаётся за GUI-прогоном в AppVeyor.
+он остаётся за GUI-прогоном в клиенте 1С (job `windows` в `build.yml`).
 
 ***
 

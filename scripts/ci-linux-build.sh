@@ -3,7 +3,8 @@
 # Сборка Linux-компоненты VanessaExt в контейнере Ubuntu 18.04.
 #
 # Зачем: версии символов glibc/libstdc++ в .so задаёт сборочное окружение, а не
-# исходный код. Образ Ubuntu1804 в AppVeyor давно подменён на 20.04, и артефакт
+# исходный код. Хостинговые образы CI (AppVeyor, ubuntu-20.04+) собирают на
+# glibc 2.28+ и артефакт
 # начинает требовать GLIBC_2.28/2.29 (statx, exp/log/pow), после чего компонента
 # не загружается на Ubuntu 18.04 (glibc 2.27) и 20.04 (2.31).
 #
@@ -11,8 +12,8 @@
 #
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:18.04 bash scripts/ci-linux-build.sh
 #
-# Номер сборки для version.h берётся из BUILD_VERSION (GitHub Actions) или из
-# APPVEYOR_BUILD_VERSION (AppVeyor) — скрипт общий для двух CI.
+# Номер сборки для version.h берётся из BUILD_VERSION (его выставляет job linux
+# в .github/workflows/build.yml).
 set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
@@ -111,7 +112,7 @@ if [ ! -x boost_1_92_0/b2 ]; then
 fi
 
 echo "== version.h"
-BUILD_VERSION="${BUILD_VERSION:-${APPVEYOR_BUILD_VERSION:-0.0.0}}"
+BUILD_VERSION="${BUILD_VERSION:-0.0.0}"
 echo "сборка ${BUILD_VERSION}"
 # Формат ровно как у manifest.ps1: значение БЕЗ кавычек и полный набор
 # макросов. AddInNative::version() возвращает STRINGIZE(VERSION_FULL), то есть

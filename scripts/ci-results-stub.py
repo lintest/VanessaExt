@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Заглушка AppVeyor API для прогона автотестов VanessaExt в GitHub Actions.
+"""Приёмник результатов автотестов VanessaExt (протокол AppVeyor API).
 
 Зачем это нужно. Внешняя обработка Example/Forms/AutotestRun при открытии читает
 рядом с собой файл app_port.txt, поднимает HTTPСоединение на localhost с этим
 портом и отправляет туда результаты тестов (PUT /api/tests) и сообщения
-(POST /api/build/messages). Файл писал appveyor.ps1, а порт принадлежал API
-AppVeyor. Без app_port.txt форма падает на чтении файла ещё до запуска тестов,
-поэтому на раннере GitHub Actions поднимается этот приёмник, а его порт
-записывается в app_port.txt. Код 1С при этом не меняется.
+(POST /api/build/messages) — это протокол публикации AppVeyor, который форма
+реализует сама. Без app_port.txt форма падает на чтении файла ещё до запуска
+тестов, поэтому на раннере GitHub Actions поднимается этот приёмник, а его
+порт записывается в app_port.txt. Код 1С при этом не меняется.
 
 Результаты прогона складываются в tests-report.json (машинночитаемо) и
 tests-report.log (глазами); оба файла перезаписываются после каждого запроса,
 поэтому отчёт уцелеет, даже если процесс прибьют по таймауту.
 
 Запуск:
-    python scripts/ci-appveyor-stub.py
-    python scripts/ci-appveyor-stub.py --output-dir .
+    python scripts/ci-results-stub.py
+    python scripts/ci-results-stub.py --output-dir .
 
 Код возврата: 0 — сервер штатно остановлен.
 """
@@ -115,7 +115,7 @@ def main():
             pass
 
     parser = argparse.ArgumentParser(
-        description="Заглушка AppVeyor API для автотестов VanessaExt")
+        description="Приёмник результатов автотестов VanessaExt (AppVeyor API)")
     parser.add_argument("--output-dir", default=".",
                         help="куда писать app_port.txt и отчёты")
     args = parser.parse_args()
@@ -124,7 +124,7 @@ def main():
     flush_report()
 
     # Порт 0 — свободный порт выбирает ядро. Порт нужен 1С, поэтому сразу
-    # отдаём его через app_port.txt, как это делал appveyor.ps1.
+    # отдаём его через app_port.txt — так его ждёт форма обработки.
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
     with open(os.path.join(OUTPUT_DIR, "app_port.txt"), "w", encoding="utf-8") as handle:

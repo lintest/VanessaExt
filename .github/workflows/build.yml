@@ -4,22 +4,15 @@ name: build
 # Windows-компонента на MSVC, внешняя обработка .epf, GUI-автотест в тонком
 # клиенте 1С и черновик релиза на master.
 #
-# AppVeyor (appveyor.yml) остаётся резервным контуром: на хостинговом
-# windows-раннере GitHub нет гарантированной интерактивной сессии, а клиенту 1С
-# нужно окно. Если автотест здесь перестанет запускаться — GUI-проверку
-# вытягивает AppVeyor.
+# Единственный контур CI. AppVeyor (appveyor.yml) удалён — его шаги перенесены
+# сюда. GUI-автотест в клиенте 1С требует окна, а на хостинговом windows-раннере
+# интерактивная сессия не гарантирована: это осознанный риск, при флаках правим
+# шаги джобы, а не возвращаем второй CI.
 on:
   push:
-    # ci/gha-port — временно, до создания PR: иначе рабочую ветку нечем
-    # прогнать (workflow_dispatch и PR недоступны токену на этом этапе).
-    branches: [develop, master, ci/gha-port]
+    branches: [develop, master]
   pull_request:
   workflow_dispatch:
-    inputs:
-      ladder:
-        description: 'Эксперимент: лестница hello world → полный VanessaExt'
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -155,7 +148,7 @@ jobs:
       # манифеста, подключение компоненты проваливалось молча — тестов 0.
       # manifest.xml обязателен: без него компоненту из макета не подключить.
       # .debug появляются только если в контейнере был eu-strip (elfutils),
-      # поэтому пакуем по факту наличия — как в appveyor.yml.
+      # поэтому пакуем по факту наличия — как раньше в AppVeyor.
       - name: Упаковка Linux-артефакта
         run: |
           set -euxo pipefail
@@ -304,13 +297,6 @@ jobs:
         env:
           KEY_1CV8T: ${{ secrets.KEY_1CV8T }}
           ADDIN_ZIP: ${{ github.workspace }}/linux-addin/AddIn.zip
-          # LADDER=1 — эксперимент «лестница»: вместо install/autotest скрипт
-          # проходит шаги hello world → полный прогон и пишет отчёт по каждому.
-          # Повседневный запуск лестницы — отдельный workflow ladder.yml: там
-          # нет сборки компоненты, артефакт берётся из прошлого прогона, и
-          # прогон занимает минуты вместо часа. Здесь режим остаётся только для
-          # ручного запуска из UI, когда нужна именно свежая сборка.
-          LADDER: ${{ inputs.ladder == true && '1' || '0' }}
         run: bash scripts/ci-linux-test.sh
 
       # По-тестовый отчёт: JUnit XML (его понимают любые CI-просмотрщики) и
@@ -383,8 +369,6 @@ jobs:
             designer-*.log
             stub.log
             success.txt
-            ladder-report.txt
-            ladder-*.log
 
   windows:
     needs: linux
@@ -517,7 +501,7 @@ jobs:
           call Build.OpenCV.bat
           if errorlevel 1 exit /b 1
 
-      # В appveyor.yml b2 запускался без address-model, то есть собирал только
+      # В прежнем AppVeyor b2 запускался без address-model, то есть собирал только
       # 32-битные библиотеки — для x64-линковки этого мало. Здесь оба прогона.
       # Boost 1.92, а не 1.84: старый bootstrap.bat знает toolset'ы только до
       # vc143 и на раннере с Visual Studio 18 падает с "Unknown toolset: vcunk".
@@ -610,15 +594,6 @@ jobs:
           cmake --build . --config Release
           if errorlevel 1 exit /b 1
 
-      # Если конфигурация OpenCV на Windows сломается снова, без этого шага
-      # в логе не видно, что реально лежит в префиксе установки.
-      - name: Диагностика OpenCV
-        if: failure()
-        shell: cmd
-        run: |
-          dir /b opencv-x32
-          dir /b opencv-x32\*.lib
-
       - name: Упаковка AddIn.zip и Debug.zip
         shell: pwsh
         run: ./scripts/ci-pack-windows.ps1 -project $env:PROJECT_NAME -version "${{ needs.linux.outputs.version }}"
@@ -636,7 +611,7 @@ jobs:
           dir /b %PROJECT_NAME%.epf
 
       # Пользователя ИБ не заводим и прослойку в конфигурации не используем:
-      # сценарий повторяет AppVeyor (appveyor.yml) — /Execute обработки с
+      # сценарий повторяет прежний прогон в AppVeyor — /Execute обработки с
       # параметром install/autotest, который разбирает собственная форма
       # Initialize. Сеанс анонимный, прав достаточно.
       #
@@ -682,7 +657,7 @@ jobs:
       - name: Приёмник результатов тестов
         shell: pwsh
         run: |
-          $stub = Start-Process python -ArgumentList 'scripts/ci-appveyor-stub.py' -PassThru `
+          $stub = Start-Process python -ArgumentList 'scripts/ci-results-stub.py' -PassThru `
             -RedirectStandardOutput 'stub.log' -RedirectStandardError 'stub.err'
           $stub.Id | Set-Content 'stub.pid'
           for ($i = 0; $i -lt 30; $i++) {
@@ -695,11 +670,10 @@ jobs:
           }
           Write-Host "приёмник слушает порт $(Get-Content app_port.txt)"
 
-      # Шаг блокирующий: провал тестов валит прогон, как в AppVeyor (там было
+      # Шаг блокирующий: провал тестов валит прогон (раньше в AppVeyor было
       # if (!(Test-Path success.txt)) { throw }). На хостинговом windows-раннере
-      # нет гарантированной интерактивной сессии — это осознанный риск; резервный
-      # контур — AppVeyor (appveyor.yml). Диагностика при падении уходит в
-      # аннотацию шага, сводку прогона и артефакты.
+      # нет гарантированной интерактивной сессии — это осознанный риск.
+      # Диагностика при падении уходит в аннотацию шага, сводку прогона и артефакты.
       - name: Автотест 1С
         id: autotest
         shell: pwsh
@@ -868,8 +842,8 @@ jobs:
             Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
 
-      # Артефакты раздельные, как в appveyor.yml (artifacts: AddIn.zip,
-      # VanessaExt.epf, Debug.zip): из AppVeyor их скачивали по отдельности, и
+      # Артефакты раздельные (как было в AppVeyor: AddIn.zip, VanessaExt.epf,
+      # Debug.zip): их скачивали по отдельности, и
       # один общий zip с ними внутри ломал привычный путь. Имена оставлены с
       # расширениями — так они и выглядят в списке артефактов прогона.
       - name: Выгрузка AddIn.zip
@@ -974,15 +948,6 @@ jobs:
           dirname "$bin" >> "$GITHUB_PATH"
           "$bin" --version
 
-      # Диагностика NativeApi: печатает тип и содержимое того, что вернула
-      # компонента. Нужна, пока строки JSON приходят пустыми.
-      - name: Диагностика NativeApi
-        continue-on-error: true
-        run: |
-          set -e
-          unzip -o -q linux-addin/AddIn.zip -d libs
-          oscript tests/oscript/probe.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
-
       - name: Прогон автотестов
         run: |
           set -e
@@ -1029,17 +994,6 @@ jobs:
           if (-not $exe) { throw 'oscript.exe не найден в архиве' }
           Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
           & $exe.FullName --version
-
-      - name: Диагностика NativeApi
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $zip = Get-ChildItem artifacts -Recurse -Filter AddIn.zip | Select-Object -First 1
-          if (-not $zip) { throw 'не найден AddIn.zip в артефактах' }
-          Expand-Archive $zip.FullName -DestinationPath libs -Force
-          $library = Get-ChildItem libs -Filter '*Win64*.dll' | Select-Object -First 1
-          if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
-          oscript 'tests/oscript/probe.os' "--библиотека=$($library.FullName)"
 
       - name: Прогон автотестов
         shell: pwsh
