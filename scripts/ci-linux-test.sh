@@ -195,15 +195,32 @@ dismiss_dialogs() {
 	command -v xdotool >/dev/null 2>&1 || return 0
 	# Клиент мог стартовать позже первого прохода — тогда pid'ов ещё не было.
 	[ -n "${CLIENT_PIDS}" ] || remember_client_pids
-	local pid id geom w h name
+	local pid id geom w h name main_id main_area area
 	for pid in ${CLIENT_PIDS}; do
+		# Главное окно — самое большое окно процесса, а не «всё, что >= 1200x800»:
+		# на раннере главное окно клиента открывается 1260x787 и по прежнему
+		# правилу считалось диалогом. Dismisser жал Enter в него, а настоящий
+		# диалог (ступень 1: '1С:Предприятие' 506x182) не разбирал вообще.
+		main_id=""
+		main_area=0
 		for id in $(xdotool search --onlyvisible --pid "${pid}" 2>/dev/null || true); do
 			geom=$(xdotool getwindowgeometry --shell "${id}" 2>/dev/null || true)
 			w=$(echo "${geom}" | awk -F= '/^WIDTH=/{print $2}')
 			h=$(echo "${geom}" | awk -F= '/^HEIGHT=/{print $2}')
 			[ -n "${w}" ] && [ -n "${h}" ] || continue
-			# Главное окно клиента — не меньше 1200x800; всё, что меньше, — диалог.
-			if [ "${w}" -ge 1200 ] && [ "${h}" -ge 800 ]; then
+			area=$(( w * h ))
+			if [ "${area}" -gt "${main_area}" ]; then
+				main_area=${area}
+				main_id=${id}
+			fi
+		done
+		for id in $(xdotool search --onlyvisible --pid "${pid}" 2>/dev/null || true); do
+			geom=$(xdotool getwindowgeometry --shell "${id}" 2>/dev/null || true)
+			w=$(echo "${geom}" | awk -F= '/^WIDTH=/{print $2}')
+			h=$(echo "${geom}" | awk -F= '/^HEIGHT=/{print $2}')
+			[ -n "${w}" ] && [ -n "${h}" ] || continue
+			# Самое большое окно процесса — главное, Enter в него не жмём.
+			if [ "${id}" = "${main_id}" ]; then
 				continue
 			fi
 			name=$(xdotool getwindowname "${id}" 2>/dev/null || true)
@@ -479,9 +496,19 @@ ladder_rung() {
 	fi
 	local epf_size
 	epf_size=$(stat -c%s "${epf}")
+	# /Out и /DumpResult — единственный способ увидеть то, что платформа говорит
+	# не в консоль, а диалогом: без них ступень 0 давала пустой ladder-0.log и
+	# ни одной строки причины. /DisableStartupDialogs и /DisableStartupMessages
+	# убирают стартовые окна клиента (приглашение, лицензия, новости) — в
+	# headless-прогоне их некому закрывать.
+	local out="${WORKDIR}/ladder-${step}-out.txt"
 	log "шаг ${step}: ${client} ENTERPRISE /LRU /F${DB} /Execute ${epf} /C ladder${step} (${epf_size} байт)"
+	rm -f "${out}" "${WORKDIR}/ladder-${step}-result.txt"
 	timeout -k 10 "${limit}" "${run_prefix[@]}" "${client}" ENTERPRISE /LRU "/F${DB}" \
-		/Execute "${epf}" /C "ladder${step}" > "ladder-${step}.log" 2>&1 &
+		/Execute "${epf}" /C "ladder${step}" \
+		/DisableStartupDialogs /DisableStartupMessages \
+		/Out "${out}" /DumpResult "${WORKDIR}/ladder-${step}-result.txt" \
+		> "ladder-${step}.log" 2>&1 &
 	local pid=$!
 	set -e
 	while kill -0 "${pid}" 2>/dev/null; do
@@ -527,6 +554,13 @@ ladder_rung() {
 		else
 			echo "  клиент ничего не напечатал"
 		fi
+		if [ -s "${WORKDIR}/ladder-${step}-out.txt" ]; then
+			echo "  сообщения платформы (/Out):"
+			tail -n 20 "${WORKDIR}/ladder-${step}-out.txt" | sed 's/^/    /'
+		fi
+		if [ -s "${WORKDIR}/ladder-${step}-result.txt" ]; then
+			echo "  результат (/DumpResult): $(head -c 200 "${WORKDIR}/ladder-${step}-result.txt" | tr '\n' ' ')"
+		fi
 		if [ -s "ladder-${step}-diag.txt" ]; then
 			echo "  окна и стек — в ladder-${step}-diag.txt"
 			# awk, а не grep|head: head закрывает трубу, grep ловит SIGPIPE,
@@ -547,17 +581,27 @@ run_ladder() {
 	log "Эксперимент: лестница hello world → полный VanessaExt"
 	: > "${LADDER_REPORT}"
 	start_dismisser
-	ladder_rung 0 "hello world: обработка открылась и сразу вышла" 120
-	ladder_rung 1 "синхронное подключение .so по пути из addin_path.txt" 180
-	ladder_rung 2 "асинхронное подключение .so по пути" 180
-	ladder_rung 3 "асинхронное подключение из макета (адрес хранилища)" 180
-	ladder_rung 4 "установка из бандла (НачатьУстановкуВнешнейКомпоненты)" 300
-	ladder_rung 5 "полный прогон VanessaExt (autotest)" 600
+	# Таймауты короткие намеренно: каждая ступень снимает диагностику на 45-й
+	# секунде, а зависание всё равно видно по rc=124. Полные 120/180/…/600
+	# растягивали один прогон лестницы до получаса без пользы для диагноза.
+	ladder_rung 0 "hello world: обработка открылась и сразу вышла" 90
+	ladder_rung 1 "синхронное подключение .so по пути из addin_path.txt" 120
+	ladder_rung 2 "асинхронное подключение .so по пути" 120
+	ladder_rung 3 "асинхронное подключение из макета (адрес хранилища)" 120
+	ladder_rung 4 "установка из бандла (НачатьУстановкуВнешнейКомпоненты)" 150
+	ladder_rung 5 "полный прогон VanessaExt (autotest)" 240
 	stop_dismisser
 	# Логи платформы клиент держит открытыми и в консоль не пишет: при зависании
 	# именно там бывает единственная запись о том, что он пытался сделать.
+	# Каталог логов у учебной поставки и у обычной разный, а версия в пути
+	# зависит от сборки — ищем по домашнему каталогу, а не по одному
+	# захардкоженному пути (прежняя копия не нашла ничего и молчала).
 	mkdir -p platform-logs
-	cp -r "${HOME}"/.1cv8t/1C/1cv8t/logs/* platform-logs/ 2>/dev/null || true
+	find "${HOME}" -maxdepth 7 -type f -name '*.log' -newermt '-3 hours' 2>/dev/null |
+		while read -r log_file; do
+			cp "${log_file}" "platform-logs/$(echo "${log_file}" | tr '/' '_')" 2>/dev/null || true
+		done
+	log "логов платформы собрано: $(ls -1 platform-logs 2>/dev/null | wc -l)"
 	echo '--- отчёт лестницы ---'
 	cat "${LADDER_REPORT}"
 	annotate notice "$(cat "${LADDER_REPORT}")"
