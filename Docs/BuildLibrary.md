@@ -39,9 +39,14 @@ cd VanessaExt
 
 Основной контур — GitHub Actions, файл `.github/workflows/build.yml`:
 
-* job **linux** собирает `.so` в контейнере `ubuntu:18.04` (скрипт
-  `scripts/ci-linux-build.sh`), проверяет ABI-базовую линию и выгружает
-  `AddIn.zip` с двумя библиотеками и их `.debug`;
+* job **linux-deps** один раз собирает зависимости Linux (RE-flex, OpenCV,
+  Boost под обе разрядности) в контейнере `ubuntu:18.04` и кладёт их в кэш —
+  симметрично `windows-deps`;
+* job **linux-build** — matrix по разрядностям: Lin32 и Lin64 собираются на
+  двух раннерах одновременно (`scripts/ci-linux-build.sh 32` / `64`), каждая
+  нога проверяет ABI-базовую линию своего `.so` и выгружает его артефактом;
+* job **linux** ждёт обе ноги, прогоняет C++ юнит-тесты и собирает `AddIn.zip`
+  с двумя библиотеками и их `.debug`;
 * job **linux-test** (ubuntu-22.04) ставит учебную платформу 1С, поднимает
   Xvfb с оконным менеджером openbox, собирает `.epf` с Linux-библиотекой и
   прогоняет автотесты в тонком клиенте (скрипт `scripts/ci-linux-test.sh`);
@@ -57,6 +62,8 @@ cd VanessaExt
 
 Linux и Windows собираются параллельно: у `windows-deps` и `windows-build`
 нет `needs: linux`, Linux-библиотеки нужны только на упаковке `AddIn.zip`.
+Разрядности внутри каждой платформы тоже собираются параллельно: `linux-build`
+и `windows-build` — matrix из двух ног.
 
 В job **linux** также прогоняются C++ юнит-тесты через ctest
 (`ProcessUtilsTest`, `RegExpTest`), в job **windows-tests** к ним добавляется

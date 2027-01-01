@@ -12,9 +12,27 @@
 #
 #   docker run --rm -v "$PWD:/src" -w /src ubuntu:18.04 bash scripts/ci-linux-build.sh
 #
-# Номер сборки для version.h берётся из BUILD_VERSION (его выставляет job linux
-# в .github/workflows/build.yml).
+# Первый аргумент — что именно делать:
+#   deps   — только зависимости (RE-flex, OpenCV, Boost) под обе разрядности;
+#   32|64  — зависимости (если их нет в workspace) и компонента этой разрядности;
+#   both   — обе разрядности подряд (по умолчанию, как локальная сборка).
+#
+# В CI разрядности собираются параллельно, на двух раннерах, поэтому скрипт
+# вызывается как `ci-linux-build.sh 32` и `ci-linux-build.sh 64`, а зависимости
+# в кэш кладёт отдельный job (`ci-linux-build.sh deps`).
+#
+# Номер сборки для version.h берётся из BUILD_VERSION (его выставляет job
+# linux-build в .github/workflows/build.yml).
 set -euo pipefail
+
+WHAT="${1:-both}"
+case "$WHAT" in
+  deps|32|64|both) ;;
+  *)
+    echo "usage: $0 [deps|32|64|both]" >&2
+    exit 2
+    ;;
+esac
 
 export DEBIAN_FRONTEND=noninteractive
 
@@ -64,6 +82,34 @@ cmake --version | head -n1
 # отказывается работать с репозиторием и падает с «dubious ownership».
 git config --global --add safe.directory '*'
 
+boost_build() {
+  local address_model="$1"
+
+  echo "== Boost ${address_model}-bit"
+  (
+    cd boost_1_92_0
+    ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi \
+      runtime-link=static release stage \
+      --with-regex --with-filesystem \
+      "address-model=${address_model}"
+  )
+}
+
+compile() {
+  local address_model="$1"
+  local build_dir="$2"
+  local target_32="$3"
+
+  echo "== CMake ${address_model}-bit"
+  rm -rf "$build_dir"
+  mkdir -p "$build_dir"
+  (
+    cd "$build_dir"
+    cmake -D CMAKE_BUILD_TYPE:STRING=RelWithDebInfo -D TARGET_PLATFORM_32:BOOL="${target_32}" ..
+    cmake --build . --config RelWithDebInfo
+  )
+}
+
 echo "== RE-flex"
 # RE-flex в репозитории — gitlink (подмодуль): после checkout это пустая папка,
 # поэтому проверяем именно наличие .git, а не каталога.
@@ -87,13 +133,24 @@ echo "== OpenCV"
 # Build.OpenCV.sh ожидает уже развёрнутый исходник (в старом пайплайне его
 # клонировали отдельным шагом install).
 # Установленные деревья приходят из кэша CI — тогда сборка пропускается.
-if [ ! -d opencv-x32 ] || [ ! -d opencv-x64 ]; then
+# В режиме одной разрядности достаточно её установочного дерева: вторую
+# разрядность собирает соседняя нога matrix.
+if [ "$WHAT" = "32" ] || [ "$WHAT" = "64" ]; then
+  opencv_missing=0
+  [ -d "opencv-x${WHAT}" ] || opencv_missing=1
+else
+  opencv_missing=0
+  [ -d opencv-x32 ] || opencv_missing=1
+  [ -d opencv-x64 ] || opencv_missing=1
+fi
+if [ "$opencv_missing" = 1 ]; then
   if [ ! -d opencv-4.5.2 ]; then
     git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
   fi
+  # Build.OpenCV.sh собирает оба дерева сразу: дешевле один раз, чем по кускам.
   ./Build.OpenCV.sh
 else
-  echo "opencv-x32 и opencv-x64 уже собраны — пропускаю"
+  echo "OpenCV уже собран — пропускаю"
 fi
 
 echo "== Boost"
@@ -109,6 +166,15 @@ fi
 # В tar-архиве boost нет готового b2 — его собирает bootstrap.sh.
 if [ ! -x boost_1_92_0/b2 ]; then
   ( cd boost_1_92_0 && ./bootstrap.sh )
+fi
+
+# Job linux-deps: только зависимости, компонента не собирается.
+if [ "$WHAT" = "deps" ]; then
+  boost_build 32
+  boost_build 64
+  echo "== Готово (только зависимости)"
+  ls -d opencv-x32 opencv-x64 boost_1_92_0/stage/lib RE-flex/bin 2>/dev/null || true
+  exit 0
 fi
 
 echo "== version.h"
@@ -131,32 +197,19 @@ cat > version.h <<EOF
 EOF
 cat version.h
 
-build() {
-  local address_model="$1"
-  local build_dir="$2"
-  local target_32="$3"
+if [ "$WHAT" = "32" ] || [ "$WHAT" = "both" ]; then
+  boost_build 32
+  compile 32 build32 ON
+fi
+if [ "$WHAT" = "64" ] || [ "$WHAT" = "both" ]; then
+  boost_build 64
+  compile 64 build64 OFF
+fi
 
-  echo "== Boost ${address_model}-bit"
-  (
-    cd boost_1_92_0
-    ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi \
-      runtime-link=static release stage \
-      --with-regex --with-filesystem \
-      "address-model=${address_model}"
-  )
-
-  echo "== CMake ${address_model}-bit"
-  rm -rf "$build_dir"
-  mkdir -p "$build_dir"
-  (
-    cd "$build_dir"
-    cmake -D CMAKE_BUILD_TYPE:STRING=RelWithDebInfo -D TARGET_PLATFORM_32:BOOL="${target_32}" ..
-    cmake --build . --config RelWithDebInfo
-  )
-}
-
-build 32 build32 ON
-build 64 build64 OFF
-
-echo "== Готово"
-ls -la bin32 bin64 2>/dev/null || true
+echo "== Готово (${WHAT})"
+# В режиме одной разрядности второго каталога нет — печатаем то, что собрано.
+for dir in bin32 bin64; do
+  if [ -d "$dir" ]; then
+    ls -la "$dir"
+  fi
+done

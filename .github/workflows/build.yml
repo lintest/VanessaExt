@@ -28,9 +28,123 @@ env:
   PROJECT_NAME: VanessaExt
 
 jobs:
-  linux:
+  # Зависимости Linux собираются ОДИН раз и кладутся в кэш: дальше две
+  # параллельные сборки (Lin32, Lin64) и упаковка только восстанавливают его.
+  # Симметрично windows-deps — иначе промах кэша означал бы одновременную
+  # сборку OpenCV и Boost на обоих раннерах: дольше и вдвое больше диска.
+  linux-deps:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
+      # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
+      # который монтируется в контейнер, поэтому их можно кэшировать между
+      # прогонами: скрипт сборки пропускает уже готовые шаги.
+      - name: Кэш зависимостей
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            opencv-4.5.2/3rdparty
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            RE-flex
+          key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # ubuntu:18.04 + gcc-7 — это и есть ABI-базовая линия артефакта
+      # (glibc 2.27 / GLIBCXX 3.4.25). Менять образ нельзя: на более свежем
+      # окружении .so потребует GLIBC_2.28+ и не загрузится на 18.04/20.04.
+      # Аргумент `deps` — собираются только зависимости, без компоненты.
+      - name: Сборка зависимостей
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh deps"
+
+  # Компиляция Linux-компоненты: matrix даёт два независимых раннера, Lin32 и
+  # Lin64 собираются одновременно, а не подряд — как Win32/Win64 у Windows.
+  # Версию каждая нога считает сама: job'ы идут параллельно, и outputs
+  # упаковки здесь ещё не существует.
+  linux-build:
+    needs: linux-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [32, 64]
+    runs-on: ubuntu-latest
+    # Запас больше, чем у упаковки: при промахе кэша нога дособирает
+    # зависимости сама (Build.OpenCV.sh строит обе разрядности сразу).
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Версия = база из VERSION + номер прогона, как 1.3.9.{build} в AppVeyor.
+      - name: Версия сборки
+        id: version
+        run: |
+          set -e
+          base=$(tr -d ' \r\n' < VERSION)
+          if [ -z "$base" ]; then
+            echo "::error::файл VERSION пуст"
+            exit 1
+          fi
+          version="$base.${{ github.run_number }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::версия сборки $version"
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            opencv-4.5.2/3rdparty
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            RE-flex
+          key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # Аргумент — разрядность: соберётся только она, зависимости уже лежат в
+      # workspace из кэша (если кэш промахнулся, они дособерутся на месте).
+      - name: Сборка Lin${{ matrix.arch }}
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e BUILD_VERSION="${{ steps.version.outputs.version }}" \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh ${{ matrix.arch }}"
+
+      - name: Проверка ABI-базовой линии
+        run: |
+          python3 tools/check_abi_baseline.py \
+            ./bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so
+
+      # Путь сохраняется: упаковщик ждёт .so в bin32 и bin64. .debug появляется
+      # только если в контейнере был eu-strip (elfutils), поэтому он указан
+      # вторым путём: if-no-files-found ругается лишь тогда, когда не нашлось
+      # ни одного файла, а сборка без .debug и раньше была допустима.
+      - name: Выгрузка Linux-библиотеки
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bin-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so
+            bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so.debug
+
+  # Упаковка Linux-артефакта и C++ юнит-тесты. Имя job'а — linux: от него
+  # зависят linux-test, windows и oscript-linux, а его outputs.version уходит
+  # в черновик релиза.
+  linux:
+    needs: [linux-deps, linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -51,10 +165,9 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "::notice::версия сборки $version"
 
-      # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
-      # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
-      # который монтируется в контейнер, поэтому их можно кэшировать между
-      # прогонами: скрипт сборки пропускает уже готовые шаги.
+      # Кэш нужен и здесь: из него берётся Boost (заголовки и stage/lib), без
+      # которого не собрать RegExpTest. OpenCV и RE-flex этому job'у не нужны,
+      # но лежат в том же кэше — раскладывать его по частям смысла нет.
       - name: Кэш зависимостей
         uses: actions/cache@v4
         with:
@@ -67,20 +180,19 @@ jobs:
             RE-flex
           key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
 
-      # ubuntu:18.04 + gcc-7 — это и есть ABI-базовая линия артефакта
-      # (glibc 2.27 / GLIBCXX 3.4.25). Менять образ нельзя: на более свежем
-      # окружении .so потребует GLIBC_2.28+ и не загрузится на 18.04/20.04.
-      - name: Сборка Linux-компоненты
-        run: |
-          set -e
-          docker run --rm -v "$PWD:/src" -w /src \
-            -e BUILD_VERSION="${{ steps.version.outputs.version }}" \
-            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh"
+      # Обе ноги сборки выгружают .so по своим каталогам, поэтому распаковка
+      # сохраняет раскладку bin32/bin64, которую ждёт упаковка ниже.
+      - name: Забрать Linux-библиотеки (Lin32)
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-bin-32
+          path: bin32
 
-      - name: Проверка ABI-базовой линии
-        run: |
-          python3 tools/check_abi_baseline.py \
-            ./bin32/${PROJECT_NAME}Lin32.so ./bin64/${PROJECT_NAME}Lin64.so
+      - name: Забрать Linux-библиотеки (Lin64)
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-bin-64
+          path: bin64
 
       # Заголовки, которые нужны при конфигурировании и сборке тестов:
       # include/com.h (через types.h и stdafx.h) требует uuid/uuid.h, а
@@ -95,16 +207,17 @@ jobs:
             libx11-dev libxtst-dev libxrandr-dev
 
       # Юнит-тесты C++. WITH_BOOST=ON обязателен: RegExpTest собирается
-      # только при наличии boost (в job'е linux он уже лежит в workspace после
-      # сборки в контейнере и кэшируется). Шаг блокирующий: провал теста валит
-      # билд. JUnit-файл ctest отдаёт сам, сводку строит ci-tests-report.py.
+      # только при наличии boost (он приходит сюда из кэша зависимостей).
+      # Шаг блокирующий: провал теста валит билд. JUnit-файл ctest отдаёт сам,
+      # сводку строит ci-tests-report.py.
       #
       # Собираем ТОЛЬКО тестовые цели. `cmake --build` без --target тянет все
       # цели проекта, включая VanessaExt и clip: у них LIBRARY_OUTPUT_PATH =
       # ${CMAKE_SOURCE_DIR}/bin64, то есть хостовая сборка (gcc 15, ubuntu-latest,
-      # -DWITH_GHERKIN=OFF) перезаписывала .so из контейнера ubuntu:18.04.
-      # В артефакт уходила компонента без GherkinParser — oscript и клиент 1С
-      # падали с «Type is not defined (...GherkinParser)» (прогон 51294291802).
+      # -DWITH_GHERKIN=OFF) перезаписывает распакованный из артефакта .so
+      # (раньше — собранный в контейнере ubuntu:18.04). В итоге в артефакт
+      # уходила компонента без GherkinParser — oscript и клиент 1С падали с
+      # «Type is not defined (...GherkinParser)» (прогон 51294291802).
       - name: Юнит-тесты C++
         run: |
           set -e
@@ -621,13 +734,29 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: windows-bin-32
-          path: .
+          path: win-bin-32
 
       - name: Забрать Windows-библиотеки (Win64)
         uses: actions/download-artifact@v4
         with:
           name: windows-bin-64
-          path: .
+          path: win-bin-64
+
+      # upload-artifact с одним файлом кладёт его в корень архива (общий
+      # предок всех путей), поэтому dll раскладываем по местам сами —
+      # ci-pack-windows.ps1 ждёт их в bin32\Release и bin64\Release.
+      - name: Раскладка Windows-библиотек
+        shell: pwsh
+        run: |
+          foreach ($arch in 32, 64) {
+            $src = Get-ChildItem "win-bin-$arch" -Recurse -Filter "*Win$arch.dll" |
+              Select-Object -First 1
+            if (-not $src) { throw "в артефакте windows-bin-$arch нет Win$arch.dll" }
+            $dst = "bin$arch\Release"
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            Copy-Item $src.FullName (Join-Path $dst $src.Name) -Force
+            Write-Host "$($src.FullName) -> $dst\$($src.Name)"
+          }
 
       # manifest.xml собирается здесь же: его читает ci-pack-windows.ps1, а
       # version.h нужен только компилятору, то есть в job'ах сборки.
