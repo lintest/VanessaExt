@@ -134,9 +134,12 @@ jobs:
         with:
           name: linux-bin-${{ matrix.arch }}
           if-no-files-found: error
+          # ${PROJECT_NAME} здесь не работает: в with.path подставляются только
+          # expression-выражения, shell-переменная останется литералом и шаг
+          # упадёт с «No files were found».
           path: |
-            bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so
-            bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so.debug
+            bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so
+            bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so.debug
 
   # Упаковка Linux-артефакта и C++ юнит-тесты. Имя job'а — linux: от него
   # зависят linux-test, windows и oscript-linux, а его outputs.version уходит
