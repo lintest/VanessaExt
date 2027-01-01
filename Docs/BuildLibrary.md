@@ -45,14 +45,21 @@ cd VanessaExt
 * job **linux-test** (ubuntu-22.04) ставит учебную платформу 1С, поднимает
   Xvfb с оконным менеджером openbox, собирает `.epf` с Linux-библиотекой и
   прогоняет автотесты в тонком клиенте (скрипт `scripts/ci-linux-test.sh`);
-* job **windows** ставит платформу 1С, собирает зависимость-зависимые
-  библиотеки (boost, OpenCV, libgit2/libssh2, RE-flex), собирает Win32/Win64,
-  пакует `AddIn.zip` и `Debug.zip` скриптом `scripts/ci-pack-windows.ps1`,
-  собирает `.epf`, прогоняет автотест в тонком клиенте и на `master` создаёт
-  черновик релиза.
+* job **windows-deps** один раз собирает зависимость-зависимые библиотеки
+  (boost, OpenCV, libgit2/libssh2, RE-flex) и кладёт их в кэш;
+* job **windows-build** — matrix по разрядностям: Win32 и Win64 собираются на
+  двух раннерах одновременно, каждая нога выгружает свою dll;
+* job **windows-tests** — C++ юнит-тесты под Windows, чтобы не задерживать
+  упаковку;
+* job **windows** ждёт `linux` и `windows-build`, пакует `AddIn.zip` и
+  `Debug.zip` скриптом `scripts/ci-pack-windows.ps1`, собирает `.epf`,
+  прогоняет автотест в тонком клиенте и на `master` создаёт черновик релиза.
+
+Linux и Windows собираются параллельно: у `windows-deps` и `windows-build`
+нет `needs: linux`, Linux-библиотеки нужны только на упаковке `AddIn.zip`.
 
 В job **linux** также прогоняются C++ юнит-тесты через ctest
-(`ProcessUtilsTest`, `RegExpTest`), в job **windows** к ним добавляется
+(`ProcessUtilsTest`, `RegExpTest`), в job **windows-tests** к ним добавляется
 `IsolatedDesktopTest`. Тестовые шаги блокирующие: провал любого теста валит
 прогон, как и провал автотестов в клиенте 1С. По-тестовая картина видна в
 сводке прогона (таблица «тест / исход / длительность»), а JUnit XML

@@ -371,25 +371,34 @@ jobs:
             designer-*.log
             success.txt
 
-  windows:
-    needs: linux
+  # Зависимости Windows собираются ОДИН раз и кладутся в кэш: дальше три
+  # параллельных job'а (Win32, Win64, юнит-тесты) только восстанавливают его.
+  # Если бы каждый собирал их сам, промах кэша означал бы три одновременные
+  # сборки OpenCV и Boost — дольше и вдвое больше диска.
+  windows-deps:
     runs-on: windows-latest
     timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Забрать Linux-артефакт
-        uses: actions/download-artifact@v4
-        with:
-          name: linux-addin
-          path: linux-addin
-
-      # manifest.ps1 пишет version.h (его читает компилятор) и manifest.xml
-      # (его пакует ci-pack-windows.ps1). Параметры у скрипта уже есть.
-      - name: version.h и manifest.xml
-        shell: cmd
-        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.linux.outputs.version }}
+      # Версия считается так же, как в job'е linux (VERSION + номер прогона):
+      # job'ы идут параллельно, и needs.linux.outputs здесь ещё не существует.
+      - name: Версия сборки
+        id: version
+        shell: bash
+        run: |
+          set -e
+          base=$(tr -d ' \r\n' < VERSION)
+          if [ -z "$base" ]; then
+            echo "::error::файл VERSION пуст"
+            exit 1
+          fi
+          version="$base.${{ github.run_number }}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::версия сборки $version"
 
       # Собранные зависимости кэшируются целиком: Boost (заголовки + stage/lib
       # под обе разрядности), установленные деревья OpenCV, исходники
@@ -409,6 +418,222 @@ jobs:
             libssh2-1.9.0
             RE-flex
           key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+
+      # RE-flex в репозитории — gitlink без .gitmodules, после checkout это
+      # пустая папка. CMakeLists.txt ждёт RE-flex/bin/win64/reflex.exe, а в
+      # ветке master форка готовый бинарник уже лежит. Собирать его MinGW-ом
+      # не нужно и опасно: build.sh падает на posix_memalign (в mingw-w64 он
+      # объявлен только при _POSIX_C_SOURCE). Исходники lib/ и unicode/ из
+      # этого же клона всё равно компилируются в составе нашей цели.
+      - name: RE-flex
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -e
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          if [ ! -f RE-flex/bin/win64/reflex.exe ]; then
+            rm -rf RE-flex
+            git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
+          fi
+          ls -la RE-flex/bin/win64
+          test -f RE-flex/bin/win64/reflex.exe
+
+      - name: OpenCV 4.5.2
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
+          if errorlevel 1 exit /b 1
+          call Build.OpenCV.bat
+          if errorlevel 1 exit /b 1
+
+      # В прежнем AppVeyor b2 запускался без address-model, то есть собирал только
+      # 32-битные библиотеки — для x64-линковки этого мало. Здесь оба прогона.
+      # Boost 1.92, а не 1.84: старый bootstrap.bat знает toolset'ы только до
+      # vc143 и на раннере с Visual Studio 18 падает с "Unknown toolset: vcunk".
+      # В 1.92 добавлено определение VS180COMNTOOLS (vc145).
+      - name: Boost 1.92
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          curl -sSfL -o boost_1_92_0.tar.gz https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
+          if errorlevel 1 exit /b 1
+          tar xzf boost_1_92_0.tar.gz
+          cd boost_1_92_0
+          call bootstrap.bat
+          if errorlevel 1 exit /b 1
+          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=32
+          if errorlevel 1 exit /b 1
+          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=64
+          if errorlevel 1 exit /b 1
+
+      - name: libgit2 и libssh2
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          git clone -q --branch=main https://github.com/libgit2/libgit2.git libgit2-1.1.0
+          if errorlevel 1 exit /b 1
+          cd libgit2-1.1.0
+          git checkout -q -b version v1.1.0
+          cd ..
+          git clone -q --branch=master https://github.com/libssh2/libssh2.git libssh2-1.9.0
+          if errorlevel 1 exit /b 1
+          cd libssh2-1.9.0
+          git checkout -q -b version libssh2-1.9.0
+          cd ..
+
+  # Компиляция Windows-компоненты идёт параллельно с Linux (needs здесь нет)
+  # и параллельно сама с собой по разрядностям: matrix даёт два независимых
+  # раннера, Win32 и Win64 собираются одновременно, а не подряд.
+  # Linux-библиотеки нужны только на упаковке AddIn.zip — она в job'е windows.
+  windows-build:
+    needs: windows-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: 32
+            cmake_arch: Win32
+          - arch: 64
+            cmake_arch: x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # manifest.ps1 пишет version.h — его читает компилятор.
+      - name: version.h
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+
+      - name: Сборка Win${{ matrix.arch }}
+        shell: cmd
+        run: |
+          mkdir build${{ matrix.arch }}
+          cd build${{ matrix.arch }}
+          cmake .. -A ${{ matrix.cmake_arch }} -DMySuffix2=${{ matrix.arch }}
+          if errorlevel 1 exit /b 1
+          cmake --build . --config Release
+          if errorlevel 1 exit /b 1
+
+      # Путь сохраняется: упаковщик ждёт dll в bin32\Release и bin64\Release.
+      - name: Выгрузка Windows-библиотеки
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-bin-${{ matrix.arch }}
+          if-no-files-found: error
+          path: bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
+
+  # Юнит-тесты Windows — отдельный job: они не должны задерживать упаковку и
+  # GUI-автотест, а провал всё равно валит прогон.
+  # Явно перечислены все тестовые цели, включая IsolatedDesktopTest
+  # (объявлена только под WIN32): без --target сборка тянет и саму компоненту,
+  # перезаписывая bin32/bin64. -C Release обязателен: генератор MSVC
+  # многоконфигурационный.
+  windows-tests:
+    needs: windows-deps
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: version.h
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v4
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+
+      - name: Юнит-тесты C++
+        shell: cmd
+        run: |
+          cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build-tests --config Release --target ProcessUtilsTest RegExpTest IsolatedDesktopTest
+          if errorlevel 1 exit /b 1
+          rem --output-junit с относительным путём ctest пишет файл ВНУТРЬ --test-dir,
+          rem поэтому путь абсолютный — иначе файла нет в корне workspace.
+          ctest --test-dir build-tests -C Release --timeout 180 --output-junit "%GITHUB_WORKSPACE%\ctest-junit.xml" --output-on-failure
+          if errorlevel 1 exit /b 1
+
+      - name: Сводка юнит-тестов
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format junit --input ctest-junit.xml `
+            --summary ctest-summary.md --title 'C++ юнит-тесты (Windows)'
+          if (Test-Path ctest-summary.md) {
+            Get-Content ctest-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Выгрузка отчёта юнит-тестов
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-windows
+          if-no-files-found: warn
+          path: |
+            ctest-junit.xml
+            ctest-summary.md
+
+  # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки: AddIn.zip
+  # собирается из Windows-dll и Linux-.so, а .epf — уже из этого AddIn.zip.
+  windows:
+    needs: [linux, windows-deps, windows-build]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Забрать Linux-артефакт
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-addin
+          path: linux-addin
+
+      - name: Забрать Windows-библиотеки (Win32)
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-bin-32
+          path: .
+
+      - name: Забрать Windows-библиотеки (Win64)
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-bin-64
+          path: .
+
+      # manifest.xml собирается здесь же: его читает ci-pack-windows.ps1, а
+      # version.h нужен только компилятору, то есть в job'ах сборки.
+      - name: manifest.xml
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
 
       # Платформа 1С — это гигабайты томов, а меняется редко: кэшируем по SHA
       # ветки platform, как на Linux.
@@ -474,130 +699,9 @@ jobs:
         shell: cmd
         run: dir /b bin\1cv8*.exe
 
-      # RE-flex в репозитории — gitlink без .gitmodules, после checkout это
-      # пустая папка. CMakeLists.txt ждёт RE-flex/bin/win64/reflex.exe, а в
-      # ветке master форка готовый бинарник уже лежит. Собирать его MinGW-ом
-      # не нужно и опасно: build.sh падает на posix_memalign (в mingw-w64 он
-      # объявлен только при _POSIX_C_SOURCE). Исходники lib/ и unicode/ из
-      # этого же клона всё равно компилируются в составе нашей цели.
-      - name: RE-flex
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -e
-          git config --local --unset-all "http.https://github.com/.extraheader" || true
-          if [ ! -f RE-flex/bin/win64/reflex.exe ]; then
-            rm -rf RE-flex
-            git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
-          fi
-          ls -la RE-flex/bin/win64
-          test -f RE-flex/bin/win64/reflex.exe
-
-      - name: OpenCV 4.5.2
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        shell: cmd
-        run: |
-          git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
-          if errorlevel 1 exit /b 1
-          call Build.OpenCV.bat
-          if errorlevel 1 exit /b 1
-
-      # В прежнем AppVeyor b2 запускался без address-model, то есть собирал только
-      # 32-битные библиотеки — для x64-линковки этого мало. Здесь оба прогона.
-      # Boost 1.92, а не 1.84: старый bootstrap.bat знает toolset'ы только до
-      # vc143 и на раннере с Visual Studio 18 падает с "Unknown toolset: vcunk".
-      # В 1.92 добавлено определение VS180COMNTOOLS (vc145).
-      - name: Boost 1.92
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        shell: cmd
-        run: |
-          curl -sSfL -o boost_1_92_0.tar.gz https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
-          if errorlevel 1 exit /b 1
-          tar xzf boost_1_92_0.tar.gz
-          cd boost_1_92_0
-          call bootstrap.bat
-          if errorlevel 1 exit /b 1
-          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=32
-          if errorlevel 1 exit /b 1
-          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=64
-          if errorlevel 1 exit /b 1
-
-      # Юнит-тесты C++ — после Boost: RegExpTest собирается только при
-      # WITH_BOOST=ON, а boost_1_92_0 приходит из кэша зависимостей или
-      # собирается шагом выше. Явно перечислены все тестовые цели, включая
-      # IsolatedDesktopTest (объявлена только под WIN32): без --target сборка
-      # тянет и саму компоненту, перезаписывая bin32/bin64.
-      # -C Release обязателен: на MSVC генератор многоконфигурационный.
-      - name: Юнит-тесты C++
-        shell: cmd
-        run: |
-          cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
-          if errorlevel 1 exit /b 1
-          cmake --build build-tests --config Release --target ProcessUtilsTest RegExpTest IsolatedDesktopTest
-          if errorlevel 1 exit /b 1
-          rem --output-junit с относительным путём ctest пишет файл ВНУТРЬ --test-dir,
-          rem поэтому путь абсолютный — иначе файла нет в корне workspace.
-          ctest --test-dir build-tests -C Release --timeout 180 --output-junit "%GITHUB_WORKSPACE%\ctest-junit.xml" --output-on-failure
-          if errorlevel 1 exit /b 1
-
-      - name: Сводка юнит-тестов
-        if: always()
-        shell: pwsh
-        run: |
-          python scripts/ci-tests-report.py --format junit --input ctest-junit.xml `
-            --summary ctest-summary.md --title 'C++ юнит-тесты (Windows)'
-          if (Test-Path ctest-summary.md) {
-            Get-Content ctest-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          }
-
-      - name: Выгрузка отчёта юнит-тестов
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ctest-windows
-          if-no-files-found: warn
-          path: |
-            ctest-junit.xml
-            ctest-summary.md
-
-      - name: libgit2 и libssh2
-        if: steps.deps-cache.outputs.cache-hit != 'true'
-        shell: cmd
-        run: |
-          git clone -q --branch=main https://github.com/libgit2/libgit2.git libgit2-1.1.0
-          if errorlevel 1 exit /b 1
-          cd libgit2-1.1.0
-          git checkout -q -b version v1.1.0
-          cd ..
-          git clone -q --branch=master https://github.com/libssh2/libssh2.git libssh2-1.9.0
-          if errorlevel 1 exit /b 1
-          cd libssh2-1.9.0
-          git checkout -q -b version libssh2-1.9.0
-          cd ..
-
-      - name: Сборка Win32
-        shell: cmd
-        run: |
-          mkdir build32
-          cd build32
-          cmake .. -A Win32 -DMySuffix2=32
-          if errorlevel 1 exit /b 1
-          cmake --build . --config Release
-          if errorlevel 1 exit /b 1
-
-      - name: Сборка Win64
-        shell: cmd
-        run: |
-          mkdir build64
-          cd build64
-          cmake .. -A x64 -DMySuffix2=64
-          if errorlevel 1 exit /b 1
-          cmake --build . --config Release
-          if errorlevel 1 exit /b 1
-
       - name: Упаковка AddIn.zip и Debug.zip
         shell: pwsh
-        run: ./scripts/ci-pack-windows.ps1 -project $env:PROJECT_NAME -version "${{ needs.linux.outputs.version }}"
+        run: ./scripts/ci-pack-windows.ps1 -project $env:PROJECT_NAME -version "${{ needs.windows-deps.outputs.version }}"
 
       - name: Конфигурация и внешняя обработка
         shell: cmd
