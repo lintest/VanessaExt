@@ -676,12 +676,14 @@ jobs:
             ctest-junit.xml
             ctest-summary.md
 
-  # Компиляция Windows-компоненты идёт параллельно с Linux (needs здесь нет)
-  # и параллельно сама с собой по разрядностям: matrix даёт два независимых
-  # раннера, Win32 и Win64 собираются одновременно, а не подряд.
-  # Linux-библиотеки нужны только на упаковке AddIn.zip — она в job'е windows.
+  # Компиляция Windows-компоненты идёт параллельно с Linux и параллельно сама
+  # с собой по разрядностям (matrix — два независимых раннера), но только после
+  # юнит-тестов: упаковка (job windows) стартует по готовым dll, а падение
+  # тестов больше не тратит час на сборку, которую всё равно не выпустить.
+  # Порядок блоков в YAML граф не задаёт: при равных needs GitHub всё равно
+  # рисует windows-build выше windows-tests — очерёдность задаётся только needs.
   windows-build:
-    needs: windows-deps
+    needs: [windows-deps, windows-tests]
     strategy:
       fail-fast: false
       matrix:
