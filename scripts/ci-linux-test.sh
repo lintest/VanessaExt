@@ -385,6 +385,96 @@ else
 	echo "::warning::${CONF_CFG} не найден, диалог защиты может остановить клиент"
 fi
 
+# --- 6a. Эксперимент «лестница»: hello world → полный VanessaExt --------
+# Вопрос, на который отвечает лестница: на каком минимальном шаге Linux-клиент
+# встаёт. Каждый шаг — отдельный запуск того же .epf с другим /C (режим
+# разбирает форма Initialize, шаги 0–4 — форма Ladder). Шаг сам завершает
+# сеанс, поэтому rc=124 (сработал timeout) означает зависание именно на нём:
+#
+#   0  обработка открылась и сразу вышла      — старт клиента и GUI
+#   1  синхронное подключение .so по пути      — dlopen и ABI библиотеки
+#   2  асинхронное подключение по пути         — НачатьПодключение... и оповещение
+#   3  асинхронное подключение из макета       — разбор бандла / адрес хранилища
+#   4  установка из бандла                     — НачатьУстановку... / ExtCompT
+#   5  полный прогон VanessaExt                — рабочий сценарий целиком
+#
+# Отчёт пишется в ladder-report.txt, уходит аннотацией и в сводку прогона.
+# Эксперимент не валит сборку: его цель — диагноз, а не зелёный чек.
+LADDER_REPORT="${WORKDIR}/ladder-report.txt"
+
+ladder_rung() {
+	local step="$1" name="$2" limit="$3"
+	log "лестница, шаг ${step}: ${name} (таймаут ${limit} с)"
+	rm -f trace.log /tmp/ci-trace.log success.txt
+	local started rc spent verdict
+	started=$(date +%s)
+	set +e
+	"${run_prefix[@]}" timeout -k 10 "${limit}" "${client}" ENTERPRISE /LRU "/F${DB}" \
+		/Execute "${PROJECT}.epf" /C "ladder${step}" > "ladder-${step}.log" 2>&1
+	rc=$?
+	set -e
+	spent=$(( $(date +%s) - started ))
+
+	verdict="шаг пройден"
+	if [ "${rc}" -eq 124 ]; then
+		verdict="ЗАВИС: клиент не завершился за ${limit} с"
+	elif [ "${rc}" -ne 0 ]; then
+		verdict="ошибка rc=${rc}"
+	elif [ "${step}" = "5" ] && [ ! -f success.txt ]; then
+		verdict="прошёл без success.txt: тесты не доехали"
+	fi
+
+	{
+		echo "шаг ${step}: ${name}"
+		echo "  ${verdict}, rc=${rc}, ${spent} с"
+		if [ -s trace.log ]; then
+			echo "  маркеры:"
+			sed 's/^/    /' trace.log
+		fi
+		if [ -s /tmp/ci-trace.log ]; then
+			[ -s trace.log ] || echo "  маркеры:"
+			sed 's/^/    /' /tmp/ci-trace.log
+		fi
+		if [ ! -s trace.log ] && [ ! -s /tmp/ci-trace.log ]; then
+			echo "  маркеров нет: клиент не дошёл до кода обработки"
+		fi
+	} >> "${LADDER_REPORT}"
+
+	# Следующий шаг должен начинать с чистого дисплея: после таймаута
+	# timeout убивает клиента, но осиротевшие окна мешают dismiss_dialogs.
+	pkill -f 1cv8 2>/dev/null || true
+	sleep 2
+}
+
+run_ladder() {
+	log "Эксперимент: лестница hello world → полный VanessaExt"
+	: > "${LADDER_REPORT}"
+	start_dismisser
+	ladder_rung 0 "hello world: обработка открылась и сразу вышла" 120
+	ladder_rung 1 "синхронное подключение .so по пути из addin_path.txt" 180
+	ladder_rung 2 "асинхронное подключение .so по пути" 180
+	ladder_rung 3 "асинхронное подключение из макета (адрес хранилища)" 180
+	ladder_rung 4 "установка из бандла (НачатьУстановкуВнешнейКомпоненты)" 300
+	ladder_rung 5 "полный прогон VanessaExt (autotest)" 600
+	stop_dismisser
+	echo '--- отчёт лестницы ---'
+	cat "${LADDER_REPORT}"
+	annotate notice "$(cat "${LADDER_REPORT}")"
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		{
+			echo '### Лестница: hello world → полный VanessaExt'
+			echo '```'
+			cat "${LADDER_REPORT}"
+			echo '```'
+		} >> "${GITHUB_STEP_SUMMARY}"
+	fi
+}
+
+if [ "${LADDER:-0}" = "1" ]; then
+	run_ladder
+	exit 0
+fi
+
 # Фаза install: платформа ставит компоненту в ExtCompT из макета обработки,
 # после чего клиент завершает работу сам.
 #
