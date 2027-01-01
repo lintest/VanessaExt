@@ -144,7 +144,9 @@ jobs:
   linux:
     needs: [linux-deps, linux-build]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Запас на случай промаха кэша: тогда Boost для юнит-тестов собирается
+    # здесь же (см. шаг ниже), а это самый долгий шаг всего контура.
+    timeout-minutes: 120
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -169,6 +171,7 @@ jobs:
       # которого не собрать RegExpTest. OpenCV и RE-flex этому job'у не нужны,
       # но лежат в том же кэше — раскладывать его по частям смысла нет.
       - name: Кэш зависимостей
+        id: deps-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -179,6 +182,18 @@ jobs:
             boost_1_92_0/stage/lib
             RE-flex
           key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # Страховка от промаха кэша (eviction, смена ключа): linux-deps кладёт
+      # зависимости в кэш, но если архива нет — юнит-тесты упали бы на
+      # конфигурировании CMake с «Boost not found». Проверяем наличие самого
+      # важного — собранных библиотек Boost — и при их отсутствии дособираем
+      # зависимости тем же скриптом, что и linux-deps.
+      - name: Дособрать зависимости (промах кэша)
+        if: hashFiles('boost_1_92_0/stage/lib/**') == ''
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh deps"
 
       # Обе ноги сборки выгружают .so по своим каталогам, поэтому распаковка
       # сохраняет раскладку bin32/bin64, которую ждёт упаковка ниже.
