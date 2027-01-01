@@ -697,9 +697,7 @@ jobs:
           # форма тестов подключает компоненту и сама.
           $install = Start-Process -FilePath $exe -PassThru `
             -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
-              '/Execute', $epf,
-              '/DisableStartupDialogs', '/DisableStartupMessages',
-              '/Out', 'autotest-install.out', '/C', 'install')
+              '/Execute', $epf, '/C', 'install')
           if (-not $install.WaitForExit(180000)) {
             Write-Host '::warning::фаза install не завершилась за 3 минуты, продолжаю без предустановки'
             Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -717,9 +715,7 @@ jobs:
           # pipe не даёт Start-Process увидеть завершение процесса.
           $client = Start-Process -FilePath $exe -PassThru `
             -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
-              '/Execute', $epf,
-              '/DisableStartupDialogs', '/DisableStartupMessages',
-              '/Out', 'autotest.out', '/C', 'autotest')
+              '/Execute', $epf, '/C', 'autotest')
 
           # Ожидание с диагностикой: молчаливый WaitForExit(600000) не даёт
           # понять, что происходит, пока клиент висит. Раз в 30 с печатаем
