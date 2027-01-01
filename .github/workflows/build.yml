@@ -12,7 +12,7 @@ on:
   push:
     # ci/gha-port — временно, до создания PR: иначе рабочую ветку нечем
     # прогнать (workflow_dispatch и PR недоступны токену на этом этапе).
-    branches: [develop, master, ci/gha-port, ci/ladder]
+    branches: [develop, master, ci/gha-port]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -306,9 +306,11 @@ jobs:
           ADDIN_ZIP: ${{ github.workspace }}/linux-addin/AddIn.zip
           # LADDER=1 — эксперимент «лестница»: вместо install/autotest скрипт
           # проходит шаги hello world → полный прогон и пишет отчёт по каждому.
-          # На ветке ci/ladder включено постоянно: workflow_dispatch токену
-          # недоступен, а эксперимент должен запускаться обычным пушем.
-          LADDER: ${{ (inputs.ladder == true || github.ref_name == 'ci/ladder') && '1' || '0' }}
+          # Повседневный запуск лестницы — отдельный workflow ladder.yml: там
+          # нет сборки компоненты, артефакт берётся из прошлого прогона, и
+          # прогон занимает минуты вместо часа. Здесь режим остаётся только для
+          # ручного запуска из UI, когда нужна именно свежая сборка.
+          LADDER: ${{ inputs.ladder == true && '1' || '0' }}
         run: bash scripts/ci-linux-test.sh
 
       # По-тестовый отчёт: JUnit XML (его понимают любые CI-просмотрщики) и
