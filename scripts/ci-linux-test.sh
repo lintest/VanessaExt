@@ -69,6 +69,24 @@ sudo apt-get install -y -qq --no-install-recommends \
 # Кириллица в сообщениях тестов: без локали 1С падает на выводе.
 sudo locale-gen ru_RU.UTF-8 >/dev/null 2>&1 || true
 
+# --- 1a. Шрифты Microsoft -------------------------------------------------
+# Без MS Core Fonts платформа при открытии формы показывает модальное
+# предупреждение «На сервере отсутствуют шрифты из состава Microsoft Core
+# Fonts». В автотесте оно перекрывает окно и висит до таймаута: клиент
+# убивают, success.txt не создаётся и прогон краснеет без внятной причины.
+# EULA подтверждаем через debconf, иначе пакет ждёт ввода.
+echo "ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true" \
+	| sudo debconf-set-selections
+if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+	ttf-mscorefonts-installer >/dev/null 2>&1; then
+	sudo fc-cache -f >/dev/null 2>&1 || true
+	log "Шрифты Microsoft Core Fonts установлены"
+else
+	# Не валим шаг: без шрифтов большинство тестов проходит, но предупреждение
+	# платформы может снова заблокировать клиент — пишем это в лог заранее.
+	log "Шрифты Microsoft Core Fonts установить не удалось (apt): диалог платформы возможен"
+fi
+
 # --- 2. Платформа 1С ------------------------------------------------------
 # Архив лежит томами linux1c.7z.001, .002, ... в ветке platform-linux.
 # Каталог DIST кэшируется в workflow, поэтому скачивание выполняется один раз
