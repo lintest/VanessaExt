@@ -58,7 +58,7 @@ log "Зависимости"
 # шага то, ради чего лог читают, — хвост с логами платформы 1С при падении.
 sudo apt-get update -qq >/dev/null
 sudo apt-get install -y -qq --no-install-recommends \
-	p7zip-full xvfb x11-utils openbox gdb \
+	p7zip-full xvfb x11-utils x11-apps openbox gdb xdotool imagemagick \
 	libwebkit2gtk-4.0-37 libjavascriptcoregtk-4.0-18 libsoup2.4-1 \
 	libglu1-mesa libgtk-3-0 libxtst6 libxrender1 libxi6 libglib2.0-0 \
 	libnss3 libxext6 libsm6 libice6 libfreetype6 libfontconfig1 \
@@ -133,6 +133,93 @@ xwininfo -root -tree >/dev/null 2>&1 || log "предупреждение: X-с�
 export NO_AT_BRIDGE=1
 export WEBKIT_DISABLE_COMPOSITING_MODE=1
 export GDK_BACKEND=x11
+
+# --- 3a. Диалоги и снимок экрана ------------------------------------------
+# Headless-клиенту некому нажать «Да»: платформа показывает модальные окна, из
+# которых в лог ничего не попадает, а клиент просто стоит в gtk_main.
+# Кандидаты — «Предупреждение безопасности» (защита от опасных действий) и
+# «Установить внешнюю компоненту?» (её поднимает НачатьУстановкуВнешнейКомпоненты
+# в форме Initialize). Признак диалога — окно процесса клиента, которое меньше
+# главного: главное окно занимает весь экран 1680x1050.
+# Снимок экрана и список окон — диагностика, а не лечение: по ним из артефакта
+# видно, что именно показано, и отличимо «модальный диалог» от «главное окно и
+# тишина». Скрипт их снимает и при зависании (см. ниже, ожидание 120 с).
+#
+# pid'ы клиента запоминаются один раз: pgrep на каждом проходе даёт разный
+# набор, если клиент успел перезапуститься.
+CLIENT_PIDS=""
+
+remember_client_pids() {
+	CLIENT_PIDS=$(pgrep -x 1cv8ct || pgrep -x 1cv8 || true)
+}
+
+# Список видимых окон клиента с геометрией и заголовками — в лог шага.
+dump_windows() {
+	command -v xdotool >/dev/null 2>&1 || return 0
+	local pid id geom name
+	for pid in ${CLIENT_PIDS}; do
+		for id in $(xdotool search --onlyvisible --pid "${pid}" 2>/dev/null || true); do
+			geom=$(xdotool getwindowgeometry "${id}" 2>/dev/null | tr '\n' ' ' || true)
+			name=$(xdotool getwindowname "${id}" 2>/dev/null || true)
+			log "  окно pid=${pid} id=${id} заголовок='${name}' ${geom}"
+		done
+	done
+}
+
+# Снимок экрана: единственное место, где виден текст диалога.
+save_screen() {
+	command -v import >/dev/null 2>&1 || return 0
+	import -window root "${1:-screen.png}" 2>/dev/null \
+		&& log "снимок экрана: ${1:-screen.png}" || true
+}
+
+dismiss_dialogs() {
+	command -v xdotool >/dev/null 2>&1 || return 0
+	# Клиент мог стартовать позже первого прохода — тогда pid'ов ещё не было.
+	[ -n "${CLIENT_PIDS}" ] || remember_client_pids
+	local pid id geom w h name
+	for pid in ${CLIENT_PIDS}; do
+		for id in $(xdotool search --onlyvisible --pid "${pid}" 2>/dev/null || true); do
+			geom=$(xdotool getwindowgeometry --shell "${id}" 2>/dev/null || true)
+			w=$(echo "${geom}" | awk -F= '/^WIDTH=/{print $2}')
+			h=$(echo "${geom}" | awk -F= '/^HEIGHT=/{print $2}')
+			[ -n "${w}" ] && [ -n "${h}" ] || continue
+			# Главное окно клиента — не меньше 1200x800; всё, что меньше, — диалог.
+			if [ "${w}" -ge 1200 ] && [ "${h}" -ge 800 ]; then
+				continue
+			fi
+			name=$(xdotool getwindowname "${id}" 2>/dev/null || true)
+			log "диалог клиента: id=${id} размер=${w}x${h} заголовок='${name}'"
+			if [ ! -f screen.png ]; then
+				save_screen screen.png
+			fi
+			# Enter нажимает кнопку по умолчанию — «Продолжить»/«Да».
+			# Клавиша идёт через XTEST (без --window): события, отправленные окну
+			# напрямую через XSendEvent, GTK игнорирует.
+			xdotool windowactivate --sync "${id}" 2>/dev/null || true
+			xdotool key --clearmodifiers Return 2>/dev/null || true
+		done
+	done
+}
+
+start_dismisser() {
+	touch .dismiss
+	(
+		while [ -f .dismiss ]; do
+			dismiss_dialogs
+			sleep 5
+		done
+	) &
+	DISMISS_PID=$!
+}
+
+stop_dismisser() {
+	rm -f .dismiss
+	if [ -n "${DISMISS_PID:-}" ]; then
+		kill "${DISMISS_PID}" 2>/dev/null || true
+		DISMISS_PID=""
+	fi
+}
 
 # --- 3a. Защита от опасных действий --------------------------------------
 # Диалог «Предупреждение безопасности» снимается параметром conf.cfg; правка
@@ -236,6 +323,7 @@ python3 scripts/ci-appveyor-stub.py > stub.log 2>&1 &
 stub_pid=$!
 
 cleanup() {
+	stop_dismisser 2>/dev/null || true
 	kill "${stub_pid}" 2>/dev/null || true
 	pkill -f 1cv8 2>/dev/null || true
 	# conf.cfg возвращаем в исходное состояние: правка нужна только этому прогону.
@@ -298,17 +386,31 @@ else
 fi
 
 # Фаза install: платформа ставит компоненту в ExtCompT из макета обработки,
-# после чего клиент завершает работу сам. Некритична — форма тестов подключает
-# компоненту и без предустановки, поэтому её падение прогон не валит.
-log "install"
-set +e
-"${run_prefix[@]}" timeout -k 10 300 "${client}" ENTERPRISE /LRU "/F${DB}" \
-	/Execute "${PROJECT}.epf" /C install > install.log 2>&1
-install_rc=$?
-set -e
-log "  install: rc=${install_rc}"
-if [ "${install_rc}" -ne 0 ]; then
-	echo "::warning::фаза install завершилась с кодом ${install_rc}, продолжаю"
+# после чего клиент завершает работу сам.
+#
+# С прямым подключением .so (addin_path.txt рядом с обработкой) установка не
+# нужна: файл грузится без разбора бандла и без записи в ExtCompT, а форма
+# AppVeyor берёт путь из addin_path.txt. Фаза при этом не просто лишняя, а
+# вредная: она поднимает асинхронное подключение из макета, которое под Linux
+# не вызывает оповещение вообще, и клиент стоит 300 с до таймаута (прогон r9:
+# install rc=124, пустой install.log, пустой registry.xml). Поэтому при прямом
+# подключении фаза пропускается.
+start_dismisser
+if [ -s addin_path.txt ]; then
+	log "install: пропущен, компонента подключается по пути из addin_path.txt"
+	: > install.log
+	install_rc=0
+else
+	log "install"
+	set +e
+	"${run_prefix[@]}" timeout -k 10 300 "${client}" ENTERPRISE /LRU "/F${DB}" \
+		/Execute "${PROJECT}.epf" /C install > install.log 2>&1
+	install_rc=$?
+	set -e
+	log "  install: rc=${install_rc}"
+	if [ "${install_rc}" -ne 0 ]; then
+		echo "::warning::фаза install завершилась с кодом ${install_rc}, продолжаю"
+	fi
 fi
 
 log "Автотест в тонком клиенте"
@@ -318,6 +420,8 @@ set +e
 "${run_prefix[@]}" timeout -k 10 600 "${client}" ENTERPRISE /LRU "/F${DB}" \
 	/Execute "${PROJECT}.epf" /C autotest > autotest.log 2>&1 &
 client_pid=$!
+# pid для dismiss_dialogs/dump_windows: pgrep по имени ловит тот же процесс.
+remember_client_pids
 
 # Пока клиент работает, раз в 30 с печатаем состояние: видно, идёт прогон или
 # клиент встал на модальном диалоге. Через две минуты снимаем стеки — по ним
@@ -335,6 +439,13 @@ while kill -0 "${client_pid}" 2>/dev/null; do
 		log "ожидание ${waited} с: строк в дереве окон ${windows}, cpu ${cpu:-?}, autotest.log $(wc -c < autotest.log 2>/dev/null || echo 0) байт"
 	fi
 	if [ "${waited}" -eq 120 ]; then
+		# Что именно показывает клиент: список видимых окон с геометрией и
+		# заголовками плюс снимок экрана. Без них не отличить модальный
+		# диалог от главного окна, а именно от этого зависит лечение.
+		remember_client_pids
+		log "окна клиента на 120 с:"
+		dump_windows
+		save_screen hang.png
 		# pgrep -x: pgrep -f ловит dbus-run-session, в чьей командной строке
 		# тоже есть «1cv8ct», и стек получался от обёртки, а не от клиента.
 		stack_pids=$(pgrep -x 1cv8ct || true)
@@ -362,6 +473,7 @@ while kill -0 "${client_pid}" 2>/dev/null; do
 done
 wait "${client_pid}"
 rc=$?
+stop_dismisser
 set -e
 log "код возврата клиента: ${rc}"
 
@@ -371,7 +483,13 @@ if [ ! -f success.txt ]; then
 	{
 		echo "linux-test: тесты не прошли (rc=${rc})"
 		echo "epf: $(ls -la "${PROJECT}.epf" 2>/dev/null | awk '{print $5" байт"}')"
-		echo "install: rc=$(cat install.log >/dev/null 2>&1 && echo см. install.log)"
+		echo "install: rc=${install_rc}"
+		echo "--- маркеры обработки (trace.log) ---"
+		cat trace.log 2>/dev/null || echo пусто
+		echo "--- маркеры обработки (/tmp/ci-trace.log) ---"
+		cat /tmp/ci-trace.log 2>/dev/null || echo пусто
+		echo "--- окна клиента ---"
+		dump_windows 2>/dev/null || true
 		echo "--- autotest.log (хвост) ---"
 		tail -n 30 autotest.log 2>/dev/null || echo пусто
 		echo "--- install.log (хвост) ---"

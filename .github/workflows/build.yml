@@ -323,14 +323,18 @@ jobs:
           summary="$GITHUB_STEP_SUMMARY"
           echo '### Автотест в клиенте 1С (Linux)' >> "$summary"
           echo '' >> "$summary"
-          if [ -f trace.log ]; then
-            {
-              echo 'Последние маркеры `trace.log`:'
-              echo '```'
-              tail -n 10 trace.log
-              echo '```'
-            } >> "$summary"
-          fi
+          # Маркеры пишутся в /tmp/ci-trace.log (абсолютный путь: у клиента свой
+          # рабочий каталог, и путь рядом с обработкой не всегда известен).
+          for markers in /tmp/ci-trace.log trace.log; do
+            if [ -s "$markers" ]; then
+              {
+                echo "Последние маркеры `$markers`:"
+                echo '```'
+                tail -n 15 "$markers"
+                echo '```'
+              } >> "$summary"
+            fi
+          done
           if [ "${{ steps.autotest.outcome }}" != "success" ]; then
             echo "::error::Автотест в клиенте 1С под Linux не прошёл (исход: ${{ steps.autotest.outcome }}). Диагностика — в аннотации шага и артефакте linux-autotest."
             exit 1
@@ -354,6 +358,11 @@ jobs:
             prepare.out
             trace.log
             /tmp/ci-trace.log
+            install.log
+            client-stacks.txt
+            stack-brief.txt
+            screen.png
+            hang.png
             addin_path.txt
             addin-ldd.txt
             ci-failure-report.txt
