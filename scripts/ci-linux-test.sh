@@ -282,6 +282,12 @@ if [ -f "${CONF_CFG}" ]; then
 	if grep -q '^[[:space:]]*DisableUnsafeActionProtection=' "${CONF_CFG}"; then
 		log "conf.cfg уже содержит DisableUnsafeActionProtection"
 	else
+		# Файл может не заканчиваться переводом строки — тогда tee -a приклеит
+		# параметр к последней строке («ConfLocation=DisableUnsafeAction...»)
+		# и платформа его не увидит.
+		if [ -s "${CONF_CFG}" ] && [ -n "$(tail -c 1 "${CONF_CFG}")" ]; then
+			echo '' | sudo tee -a "${CONF_CFG}" >/dev/null
+		fi
 		echo 'DisableUnsafeActionProtection=.*' | sudo tee -a "${CONF_CFG}" >/dev/null \
 			|| fail "не удалось дописать ${CONF_CFG}"
 		log "в conf.cfg добавлен DisableUnsafeActionProtection=.*"

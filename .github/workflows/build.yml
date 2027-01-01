@@ -632,15 +632,24 @@ jobs:
           }
           Write-Host "conf.cfg: $($cfg.FullName)"
           Copy-Item $cfg.FullName 'conf.cfg.orig' -Force
+          # Файл платформы может не заканчиваться переводом строки. Тогда
+          # Add-Content приклеивает параметр к последней строке — получается
+          # «ConfLocation=DisableUnsafeActionProtection=.*», платформа параметра
+          # не видит, диалог защиты остаётся и клиент висит. Поэтому строку
+          # дописываем сами, гарантируя перевод строки перед ней.
           $text = Get-Content $cfg.FullName -Raw
           if ($text -match '(?m)^\s*DisableUnsafeActionProtection=') {
             Write-Host 'conf.cfg уже содержит DisableUnsafeActionProtection'
           }
           else {
-            Add-Content -Path $cfg.FullName -Value 'DisableUnsafeActionProtection=.*' -Encoding utf8
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`r`n" }
+            $text += "DisableUnsafeActionProtection=.*`r`n"
+            $utf8 = New-Object System.Text.UTF8Encoding $false
+            [System.IO.File]::WriteAllText($cfg.FullName, $text, $utf8)
             Write-Host 'в conf.cfg добавлен DisableUnsafeActionProtection=.*'
           }
           $cfg.FullName | Set-Content 'conf_cfg_path.txt'
+          Write-Host '--- conf.cfg ---'
           Get-Content $cfg.FullName
 
       # Форма Example/Forms/AutotestRun при открытии читает app_port.txt и шлёт
@@ -718,6 +727,31 @@ jobs:
           # по ним видно, встал ли клиент на диалоге или просто медленно идёт.
           $deadline = (Get-Date).AddMinutes(10)
           $waited = 0
+
+          # Если клиент встал на диалоге, из логов это не видно: окно есть,
+          # но какой в нём текст — неизвестно. Поэтому при каждом опросе
+          # перечисляем окна всех процессов сеанса и один раз сохраняем снимок
+          # экрана в артефакт. Здесь-строку с C#-кодом внутри блочного скаляра
+          # YAML держать нельзя (строки heredoc идут с нулевым отступом и рвут
+          # скаляр), поэтому обходимся MainWindowTitle.
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          function Save-Screen([string] $path) {
+            try {
+              $rect = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bmp = New-Object System.Drawing.Bitmap $rect.Width, $rect.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
+              $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+              $graphics.Dispose()
+              $bmp.Dispose()
+              Write-Host "   снимок экрана: $path"
+            }
+            catch {
+              Write-Host "   снимок экрана не удался: $($_.Exception.Message)"
+            }
+          }
+
           while (-not $client.HasExited) {
             if (Test-Path 'success.txt') { break }
             Start-Sleep -Seconds 10
@@ -725,6 +759,10 @@ jobs:
             if ($waited % 30 -ne 0) { continue }
 
             Write-Host "== ожидание $waited с"
+            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {
+              Write-Host ("   окно: pid={0} {1} '{2}'" -f $_.Id, $_.ProcessName, $_.MainWindowTitle)
+            }
+            if ($waited -eq 30) { Save-Screen 'screen.png' }
             $proc = Get-Process -Id $client.Id -ErrorAction SilentlyContinue
             if ($proc) {
               Write-Host ("   клиент: cpu={0:N1}с память={1:N0}МБ потоков={2} окно='{3}'" -f `
@@ -861,6 +899,8 @@ jobs:
             autotest-install.log
             autotest-install.out
             example.log
+            trace.log
+            screen*.png
             ${{ runner.temp }}\ci-trace.log
 
       # outcome проверяется явно: шаг автотеста неблокирующий, поэтому success()
