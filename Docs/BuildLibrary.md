@@ -35,6 +35,69 @@ cd VanessaExt
 ./build.sh
 ```
 
+### Сборка в CI
+
+Основной контур — GitHub Actions, файл `.github/workflows/build.yml`:
+
+* job **linux** собирает `.so` в контейнере `ubuntu:18.04` (скрипт
+  `scripts/ci-linux-build.sh`), проверяет ABI-базовую линию и выгружает
+  `AddIn.zip` с двумя библиотеками и их `.debug`;
+* job **linux-test** (ubuntu-22.04) ставит учебную платформу 1С, поднимает
+  Xvfb с оконным менеджером openbox, собирает `.epf` с Linux-библиотекой и
+  прогоняет автотесты в тонком клиенте (скрипт `scripts/ci-linux-test.sh`);
+* job **windows** ставит платформу 1С, собирает зависимость-зависимые
+  библиотеки (boost, OpenCV, libgit2/libssh2, RE-flex), собирает Win32/Win64,
+  пакует `AddIn.zip` и `Debug.zip` скриптом `scripts/ci-pack-windows.ps1`,
+  собирает `.epf`, прогоняет автотест в тонком клиенте и на `master` создаёт
+  черновик релиза.
+
+В job **linux** также прогоняются C++ юнит-тесты через ctest
+(`ProcessUtilsTest`, `RegExpTest`), в job **windows** к ним добавляется
+`IsolatedDesktopTest`. Тестовые шаги блокирующие: провал любого теста валит
+прогон, как и провал автотестов в клиенте 1С. По-тестовая картина видна в
+сводке прогона (таблица «тест / исход / длительность», как вкладка Tests в
+AppVeyor), а JUnit XML (`ctest-junit.xml`, `junit-1c-*.xml`) выгружается
+артефактами — его понимают любые CI-просмотрщики. Отчёты строит
+`scripts/ci-tests-report.py`.
+
+Платформа для Linux-прогона берётся из ветки `platform-linux` репозитория
+`lintest/tools1c`; каталог `~/1c/dist` кэшируется по SHA этой ветки. Образ
+`ubuntu-22.04`, а не 24.04: платформа собрана под WebKitGTK 4.0
+(`libwebkit2gtk-4.0`, `libsoup-2.4`). Заодно это проверка ABI-базовой линии —
+`.so` собрана на 18.04 и должна загрузиться на более новой системе.
+
+Часть автотестов платформозависима, поэтому в
+`Example/Forms/Autotests/Ext/Form/Module.bsl` набор фильтруется функцией
+`ЭтоЛинукс()`:
+
+* `Тест_УправлениеПриложением`, `Тест_УвеличениеЭкрана`,
+  `Тест_МетодыВизуаилзации` — построены на UIAutomation/WinAPI/Magnifier и
+  объявлены в `WindowsControl.cpp` внутри `#ifdef _WINDOWS`;
+* `Тест_ФункционалGit` и проверка компоненты `GitFor1C` — libgit2
+  собирается только на Windows (`CMakeLists.txt`: `NOT UNIX AND WITH_LIBGIT2`);
+* проверки «занятого файла» в `Тест_ОшибкиПарсингаGherkin` — в POSIX файл,
+  открытый на запись, доступен на чтение, поэтому эти проверки только для
+  Windows.
+
+Оконный менеджер в Linux-прогоне обязателен: без WM не работают активное окно,
+позиционирование и максимизация, которые проверяют
+`Тест_СвойстваУправлениеОкнами` и `Тест_МетодыУправлениеОкнами`.
+
+Версия сборки складывается из файла `VERSION` (база, сейчас `1.3.9`) и номера
+прогона: `1.3.9.<run_number>`. Для job'а windows нужен секрет репозитория
+`KEY_1CV8T` — пароль к архиву платформы в `lintest/tools1c`.
+
+Автотест запускает внешнюю обработку `Example/Forms/AppVeyor`, а та при открытии
+читает `app_port.txt` и отправляет результаты в API AppVeyor. В GitHub Actions
+API нет, поэтому на раннере поднимается локальный приёмник
+`scripts/ci-appveyor-stub.py`; он же пишет `tests-report.json` и
+`tests-report.log` в артефакты. Код 1С при этом не меняется.
+
+AppVeyor (`appveyor.yml`) сохранён как резервный контур: на хостинговом
+windows-раннере GitHub нет гарантированной интерактивной сессии, а клиенту 1С
+нужно окно. Черновики релизов AppVeyor больше не публикует — это делает только
+GitHub Actions.
+
 ### Совместимость артефакта с дистрибутивами (ABI-базовая линия)
 
 Собранная библиотека должна загружаться на Ubuntu 18.04 (glibc 2.27,
@@ -61,18 +124,31 @@ python3 tools/check_abi_baseline.py --glibc 2.27 --glibcxx 3.4.25 \
 ужесточить или ослабить, например для сборки под более старый дистрибутив:
 `--glibc 2.17 --glibcxx 3.4.19`.
 
-Для сборки и запуска тестов ядра процессов:
+Для сборки и запуска C++ юнит-тестов:
 ```bash
 cmake -S . -B build \
-  -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=OFF \
+  -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
   -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
-cmake --build build --target ProcessUtilsTest
-ctest --test-dir build --output-on-failure
+cmake --build build
+ctest --test-dir build --output-junit junit.xml --output-on-failure
 ```
-Тестовый таргет `ProcessUtilsTest` собирает только `src/ProcessUtils.cpp`
-и не требует X11/OpenCV/Boost. Артефакт теста пишется в `build/tests`,
-а не в исходное дерево. Для сборки всей библиотеки используйте `./build.sh`
-или обычный `cmake --build build` с установленными зависимостями.
+`WITH_BOOST=ON` нужен для `RegExpTest`: он собирает `src/RegExpEngine.cpp`
+с `USE_BOOST`. `ProcessUtilsTest` собирает только `src/ProcessUtils.cpp` и
+не требует X11/OpenCV/libgit2. `IsolatedDesktopTest` объявлен только под
+WIN32 и запускает `notepad.exe` на изолированном рабочем столе — на Linux
+его в наборе нет. Без Boost можно собрать только `ProcessUtilsTest`:
+`cmake --build build --target ProcessUtilsTest`. Артефакты тестов пишутся
+в `build/tests`, а не в исходное дерево. Для сборки всей библиотеки
+используйте `./build.sh` или обычный `cmake --build build` с
+установленными зависимостями.
+
+Сводку по тестам и JUnit-отчёт для CI можно построить вручную:
+```bash
+python3 scripts/ci-tests-report.py --format junit --input junit.xml \
+  --summary tests-summary.md --title "C++ юнит-тесты"
+python3 scripts/ci-tests-report.py --format appveyor --input tests-report.json \
+  --junit junit-1c.xml --summary tests-summary.md --title "Автотесты 1С"
+```
 
 Сборка библотеки [**boost**](https://www.boost.org/doc/libs/1_72_0/more/getting_started/windows.html#prepare-to-use-a-boost-library-binary) для Windows
 ```Batchfile
@@ -133,6 +209,41 @@ reboot
 
 Если в момент присоединения к процессу 1с возникает ошибка доступа,
 можно выполнить следующую [инструкцию](https://askubuntu.com/questions/41629/after-upgrade-gdb-wont-attach-to-process).
+
+## Автотесты компоненты без платформы 1С (OneScript)
+
+Часть автотестов компоненты не требует ни платформы 1С, ни GUI: ей достаточно
+нативной внешней компоненты. Такой набор гоняется через
+[OneScript](https://oscript.io/) — независимую реализацию виртуальной машины
+языка 1С.
+
+Запуск из корня репозитория (пути к `keywords.json` и картинкам отсчитываются
+от текущего каталога):
+
+```bash
+oscript tests/oscript/runner.os --библиотека=bin64/VanessaExtLin64.so
+```
+
+Если `--библиотека` не указан, раннер сам ищет собранную библиотеку в
+`bin64`/`bin32` (`*Lin64.so` на Linux, `*Win64.dll` на Windows).
+
+Что делает раннер:
+1. подключает собранную библиотеку как нативную внешнюю компоненту;
+2. загружает существующие модули `Example/Forms/xUnitBDD` и
+   `Example/Forms/Autotests`, вырезав директивы `&НаКлиенте` и `&НаСервере` —
+   OneScript их не поддерживает;
+3. играет роль владельца тестов (те же методы, что у формы `AppVeyor`:
+   `Добавить`, `ДобавитьШаг`, `ЗаписатьПроблему`, `ПрерватьТест`);
+4. завершается с ненулевым кодом, если хотя бы один тест упал.
+
+Чтобы модули тестов оставались загружаемыми в обе среды, платформенные вызовы
+в них спрятаны в `Вычислить` (`СистемнаяИнформация`, `ТипПлатформы`,
+`ЧтениеZipФайла`, `Картинка`, `COMОбъект`), а `ЭтоЛинукс()` и `ЭтоКартинка()`
+не используют платформенных объектов. При правке тестов это нужно сохранять.
+
+Что заведомо не проверяется в этом контуре: UIAutomation, виртуальные рабочие
+столы, увеличение экрана, визуализация, звук и прочий Windows-only функционал —
+он остаётся за GUI-прогоном в AppVeyor.
 
 ***
 

@@ -1,4 +1,4 @@
-version: 1.3.9.{build}
+version: 1.4.0.{build}
 configuration: Release
 platform: x64
 
@@ -12,7 +12,7 @@ skip_tags: true
 
 environment:
   matrix:
-    - APPVEYOR_BUILD_WORKER_IMAGE: Ubuntu
+    - APPVEYOR_BUILD_WORKER_IMAGE: Ubuntu1804
       job_name: Linux
     - APPVEYOR_BUILD_WORKER_IMAGE: Visual Studio 2019
       job_depends_on: Linux
@@ -74,25 +74,33 @@ install:
   - cmd: Build.OpenCV.bat
   - sh: ./Build.OpenCV.sh
 
-  - appveyor DownloadFile https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.gz
-  - tar xzf boost_1_84_0.tar.gz
-  - cd boost_1_84_0
+  - appveyor DownloadFile https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
+  - tar xzf boost_1_92_0.tar.gz
+  - cd boost_1_92_0
   - sh: ./bootstrap.sh
   - cmd: bootstrap.bat
-  - cmd: b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-date_time --with-filesystem
+  - cmd: b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem
   - cd ..
 
 init:
   - cmd: cmake --version
   - cmd: msbuild /version
   - cmd: echo.
+  # Источник истины по версии — файл VERSION (его читает GitHub Actions).
+  # Здесь база версии зашита в строку version: выше, поэтому расхождение
+  # только предупреждаем: AppVeyor остаётся резервным контуром.
+  - sh: |
+      base=$(tr -d ' \r\n' < VERSION)
+      if [ "$base" != "1.3.9" ]; then
+        echo "WARNING: версия в appveyor.yml (1.3.9) не совпадает с VERSION ($base)"
+      fi
 
 build_script:
   - sh: echo "#define VERSION_FULL " ${APPVEYOR_BUILD_VERSION} > "version.h"
   - cmd: powershell -File manifest.ps1
 
-  - sh: cd boost_1_84_0
-  - sh: ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi runtime-link=static release stage --with-regex --with-date_time --with-filesystem address-model=32
+  - sh: cd boost_1_92_0
+  - sh: ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=32
   - sh: cd ..
   - mkdir build32
   - cd build32
@@ -102,8 +110,8 @@ build_script:
   - cmd: cmake --build . --config Release
   - cd ..
 
-  - sh: cd boost_1_84_0
-  - sh: ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi runtime-link=static release stage --with-regex --with-date_time --with-filesystem address-model=64
+  - sh: cd boost_1_92_0
+  - sh: ./b2 cxxflags="-fPIC -std=c++17" link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=64
   - sh: cd ..
   - mkdir build64
   - cd build64
@@ -118,9 +126,9 @@ for:
       only:
         - job_name: Linux
 
-    # Образ Ubuntu1804 удалён в AppVeyor; сборка идёт в контейнере ubuntu:18.04,
-    # чтобы glibc-символы артефакта оставались на уровне GLIBC_2.27 (gcc-7)
-    # и компонента загружалась на 18.04/20.04.
+    # Образ Ubuntu1804 в AppVeyor подменён на 20.04 (в логах ставятся пакеты 2.31),
+    # поэтому glibc-символы артефакта уезжают в GLIBC_2.28/2.29 и компонента не
+    # загружается на 18.04/20.04. Собираем в контейнере с настоящим 18.04.
     install:
       - sh: 'echo "Linux: зависимости и сборка выполняются в контейнере ubuntu:18.04"'
 
@@ -191,14 +199,7 @@ for:
       - path: autotest.log
       - path: example.log
 
-    deploy:
-      - provider: GitHub
-        auth_token:
-          secure: v7P89NQ2I5+WGNNdhpFrZEt6OCTPf8A8VSC5rttZMXh3DJ2fTChNEjZ1Wvm3kfBt
-        repository: lintest/VanessaExt
-        artifact: AddIn.zip, Debug.zip, VanessaExt.epf
-        draft: true
-        prerelease: true
-        force_update: true
-        on:
-          branch: master
+    # Публикация черновика релиза переехала в GitHub Actions
+    # (.github/workflows/build.yml, шаг "Draft release"). Здесь деплой убран,
+    # чтобы на master не появлялось два черновика на один коммит. Вместе с ним
+    # удалён и GitHub-токен, который лежал в этом файле.
