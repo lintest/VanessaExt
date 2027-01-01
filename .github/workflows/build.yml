@@ -613,62 +613,6 @@ jobs:
           git checkout -q -b version libssh2-1.9.0
           cd ..
 
-  # Компиляция Windows-компоненты идёт параллельно с Linux (needs здесь нет)
-  # и параллельно сама с собой по разрядностям: matrix даёт два независимых
-  # раннера, Win32 и Win64 собираются одновременно, а не подряд.
-  # Linux-библиотеки нужны только на упаковке AddIn.zip — она в job'е windows.
-  windows-build:
-    needs: windows-deps
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: 32
-            cmake_arch: Win32
-          - arch: 64
-            cmake_arch: x64
-    runs-on: windows-latest
-    timeout-minutes: 90
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      # manifest.ps1 пишет version.h — его читает компилятор.
-      - name: version.h
-        shell: cmd
-        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
-
-      - name: Кэш зависимостей
-        uses: actions/cache@v5
-        with:
-          path: |
-            opencv-x32
-            opencv-x64
-            boost_1_92_0/boost
-            boost_1_92_0/stage/lib
-            libgit2-1.1.0
-            libssh2-1.9.0
-            RE-flex
-          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
-
-      - name: Сборка Win${{ matrix.arch }}
-        shell: cmd
-        run: |
-          mkdir build${{ matrix.arch }}
-          cd build${{ matrix.arch }}
-          cmake .. -A ${{ matrix.cmake_arch }} -DMySuffix2=${{ matrix.arch }}
-          if errorlevel 1 exit /b 1
-          cmake --build . --config Release
-          if errorlevel 1 exit /b 1
-
-      # Путь сохраняется: упаковщик ждёт dll в bin32\Release и bin64\Release.
-      - name: Выгрузка Windows-библиотеки
-        uses: actions/upload-artifact@v6
-        with:
-          name: windows-bin-${{ matrix.arch }}
-          if-no-files-found: error
-          path: bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
-
   # Юнит-тесты Windows — отдельный job: они не должны задерживать упаковку и
   # GUI-автотест, а провал всё равно валит прогон.
   # Явно перечислены все тестовые цели, включая IsolatedDesktopTest
@@ -731,6 +675,62 @@ jobs:
           path: |
             ctest-junit.xml
             ctest-summary.md
+
+  # Компиляция Windows-компоненты идёт параллельно с Linux (needs здесь нет)
+  # и параллельно сама с собой по разрядностям: matrix даёт два независимых
+  # раннера, Win32 и Win64 собираются одновременно, а не подряд.
+  # Linux-библиотеки нужны только на упаковке AddIn.zip — она в job'е windows.
+  windows-build:
+    needs: windows-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: 32
+            cmake_arch: Win32
+          - arch: 64
+            cmake_arch: x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # manifest.ps1 пишет version.h — его читает компилятор.
+      - name: version.h
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+
+      - name: Сборка Win${{ matrix.arch }}
+        shell: cmd
+        run: |
+          mkdir build${{ matrix.arch }}
+          cd build${{ matrix.arch }}
+          cmake .. -A ${{ matrix.cmake_arch }} -DMySuffix2=${{ matrix.arch }}
+          if errorlevel 1 exit /b 1
+          cmake --build . --config Release
+          if errorlevel 1 exit /b 1
+
+      # Путь сохраняется: упаковщик ждёт dll в bin32\Release и bin64\Release.
+      - name: Выгрузка Windows-библиотеки
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-bin-${{ matrix.arch }}
+          if-no-files-found: error
+          path: bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
 
   # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки: AddIn.zip
   # собирается из Windows-dll и Linux-.so, а .epf — уже из этого AddIn.zip.
