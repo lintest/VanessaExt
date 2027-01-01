@@ -402,15 +402,57 @@ fi
 # Эксперимент не валит сборку: его цель — диагноз, а не зелёный чек.
 LADDER_REPORT="${WORKDIR}/ladder-report.txt"
 
+# Снимок состояния висящего клиента. Окна отвечают на вопрос «модальный
+# диалог или пустое главное окно», снимок показывает текст диалога, а стек
+# gdb — на чём именно стоит главный поток. Без этого лестница различает только
+# «завис/не завис», а причина остаётся гаданием.
+collect_hang_diagnostics() {
+	local prefix="$1"
+	{
+		echo "=== окна клиента ==="
+		remember_client_pids
+		dump_windows
+	} > "${prefix}-diag.txt" 2>&1
+	save_screen "${prefix}.png"
+	local stack_pids
+	stack_pids=$(pgrep -x 1cv8ct || pgrep -x 1cv8 || true)
+	if [ -n "${stack_pids}" ] && command -v gdb >/dev/null 2>&1; then
+		for stack_pid in ${stack_pids}; do
+			echo "=== pid ${stack_pid}: $(ps -o args= -p "${stack_pid}" | cut -c1-160) ===" \
+				>> "${prefix}-diag.txt"
+			sudo timeout 90 gdb -batch -p "${stack_pid}" \
+				-ex "thread apply all bt" >> "${prefix}-diag.txt" 2>&1 || true
+		done
+	fi
+	log "диагностика зависания: ${prefix}-diag.txt, ${prefix}.png"
+}
+
 ladder_rung() {
 	local step="$1" name="$2" limit="$3"
 	log "лестница, шаг ${step}: ${name} (таймаут ${limit} с)"
 	rm -f trace.log /tmp/ci-trace.log success.txt
-	local started rc spent verdict
+	local started rc spent verdict diag_done=0
 	started=$(date +%s)
+	# Клиент запускается в фоне, а не через синхронный timeout: пока он висит,
+	# надо успеть снять окна, снимок экрана и стек gdb. Синхронный вызов отдаёт
+	# управление только после убийства процесса, и снимать уже нечего —
+	# именно этого не хватило первому прогону лестницы (пустые ladder-N.log,
+	# ни одного маркера, ни одной зацепки).
 	set +e
-	"${run_prefix[@]}" timeout -k 10 "${limit}" "${client}" ENTERPRISE /LRU "/F${DB}" \
-		/Execute "${PROJECT}.epf" /C "ladder${step}" > "ladder-${step}.log" 2>&1
+	timeout -k 10 "${limit}" "${run_prefix[@]}" "${client}" ENTERPRISE /LRU "/F${DB}" \
+		/Execute "${PROJECT}.epf" /C "ladder${step}" > "ladder-${step}.log" 2>&1 &
+	local pid=$!
+	set -e
+	while kill -0 "${pid}" 2>/dev/null; do
+		spent=$(( $(date +%s) - started ))
+		if [ "${diag_done}" -eq 0 ] && [ "${spent}" -ge 45 ]; then
+			diag_done=1
+			collect_hang_diagnostics "ladder-${step}"
+		fi
+		sleep 5
+	done
+	set +e
+	wait "${pid}"
 	rc=$?
 	set -e
 	spent=$(( $(date +%s) - started ))
@@ -438,6 +480,16 @@ ladder_rung() {
 		if [ ! -s trace.log ] && [ ! -s /tmp/ci-trace.log ]; then
 			echo "  маркеров нет: клиент не дошёл до кода обработки"
 		fi
+		if [ -s "ladder-${step}.log" ]; then
+			echo "  вывод клиента (${step}):"
+			tail -n 10 "ladder-${step}.log" | sed 's/^/    /'
+		else
+			echo "  клиент ничего не напечатал"
+		fi
+		if [ -s "ladder-${step}-diag.txt" ]; then
+			echo "  окна и стек — в ladder-${step}-diag.txt"
+			grep -E 'заголовок=|Thread 1 \(|^#[0-9]+ ' "ladder-${step}-diag.txt" | head -n 12 | sed 's/^/    /'
+		fi
 	} >> "${LADDER_REPORT}"
 
 	# Следующий шаг должен начинать с чистого дисплея: после таймаута
@@ -457,6 +509,10 @@ run_ladder() {
 	ladder_rung 4 "установка из бандла (НачатьУстановкуВнешнейКомпоненты)" 300
 	ladder_rung 5 "полный прогон VanessaExt (autotest)" 600
 	stop_dismisser
+	# Логи платформы клиент держит открытыми и в консоль не пишет: при зависании
+	# именно там бывает единственная запись о том, что он пытался сделать.
+	mkdir -p platform-logs
+	cp -r "${HOME}"/.1cv8t/1C/1cv8t/logs/* platform-logs/ 2>/dev/null || true
 	echo '--- отчёт лестницы ---'
 	cat "${LADDER_REPORT}"
 	annotate notice "$(cat "${LADDER_REPORT}")"

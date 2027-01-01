@@ -120,6 +120,8 @@ jobs:
           path: |
             ladder-report.txt
             ladder-*.log
+            ladder-*-diag.txt
+            ladder-*.png
             trace.log
             /tmp/ci-trace.log
             addin_path.txt
