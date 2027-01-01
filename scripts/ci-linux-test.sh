@@ -173,6 +173,24 @@ save_screen() {
 		&& log "снимок экрана: ${1:-screen.png}" || true
 }
 
+# Снимок каждого видимого окна клиента отдельным файлом. Текст модального
+# диалога не попадает ни в заголовок окна, ни в консоль: прочитать его можно
+# только с картинки. Общий снимок экрана тут плох — диалог на нём мелкий, а
+# окно целиком снимается в натуральном размере.
+snapshot_windows() {
+	local prefix="$1"
+	command -v xdotool >/dev/null 2>&1 || return 0
+	command -v import >/dev/null 2>&1 || return 0
+	[ -n "${CLIENT_PIDS}" ] || remember_client_pids
+	local pid id
+	for pid in ${CLIENT_PIDS}; do
+		for id in $(xdotool search --onlyvisible --pid "${pid}" 2>/dev/null || true); do
+			import -window "${id}" "${prefix}-win-${id}.png" 2>/dev/null \
+				&& log "снимок окна: ${prefix}-win-${id}.png" || true
+		done
+	done
+}
+
 dismiss_dialogs() {
 	command -v xdotool >/dev/null 2>&1 || return 0
 	# Клиент мог стартовать позже первого прохода — тогда pid'ов ещё не было.
@@ -192,6 +210,15 @@ dismiss_dialogs() {
 			log "диалог клиента: id=${id} размер=${w}x${h} заголовок='${name}'"
 			if [ ! -f screen.png ]; then
 				save_screen screen.png
+			fi
+			# Enter закроет окно вместе с текстом — снимаем диалог один раз на id,
+			# иначе в артефактах окажется двадцать одинаковых картинок главного окна
+			# и ни одной с сообщением платформы.
+			if [ ! -f ".seen-dialog-${id}" ]; then
+				: > ".seen-dialog-${id}"
+				command -v import >/dev/null 2>&1 \
+					&& import -window "${id}" "dialog-${id}.png" 2>/dev/null \
+					&& log "снимок диалога: dialog-${id}.png ('${name}')" || true
 			fi
 			# Enter нажимает кнопку по умолчанию — «Продолжить»/«Да».
 			# Клавиша идёт через XTEST (без --window): события, отправленные окну
@@ -414,6 +441,7 @@ collect_hang_diagnostics() {
 		dump_windows
 	} > "${prefix}-diag.txt" 2>&1
 	save_screen "${prefix}.png"
+	snapshot_windows "${prefix}"
 	local stack_pids
 	stack_pids=$(pgrep -x 1cv8ct || pgrep -x 1cv8 || true)
 	if [ -n "${stack_pids}" ] && command -v gdb >/dev/null 2>&1; then
@@ -439,8 +467,21 @@ ladder_rung() {
 	# именно этого не хватило первому прогону лестницы (пустые ladder-N.log,
 	# ни одного маркера, ни одной зацепки).
 	set +e
+	# /Execute — только абсолютным путём и с проверкой существования: у клиента
+	# свой рабочий каталог, и относительный «VanessaExt.epf» может просто не
+	# найтись (тогда платформа открывает пустое главное окно и молчит).
+	local epf="${WORKDIR}/${PROJECT}.epf"
+	if [ ! -s "${epf}" ]; then
+		echo "шаг ${step}: ${name}" >> "${LADDER_REPORT}"
+		echo "  НЕТ ФАЙЛА: ${epf}" >> "${LADDER_REPORT}"
+		log "нет файла ${epf} — шаг ${step} пропущен"
+		return 0
+	fi
+	local epf_size
+	epf_size=$(stat -c%s "${epf}")
+	log "шаг ${step}: ${client} ENTERPRISE /LRU /F${DB} /Execute ${epf} /C ladder${step} (${epf_size} байт)"
 	timeout -k 10 "${limit}" "${run_prefix[@]}" "${client}" ENTERPRISE /LRU "/F${DB}" \
-		/Execute "${PROJECT}.epf" /C "ladder${step}" > "ladder-${step}.log" 2>&1 &
+		/Execute "${epf}" /C "ladder${step}" > "ladder-${step}.log" 2>&1 &
 	local pid=$!
 	set -e
 	while kill -0 "${pid}" 2>/dev/null; do
@@ -488,7 +529,11 @@ ladder_rung() {
 		fi
 		if [ -s "ladder-${step}-diag.txt" ]; then
 			echo "  окна и стек — в ladder-${step}-diag.txt"
-			grep -E 'заголовок=|Thread 1 \(|^#[0-9]+ ' "ladder-${step}-diag.txt" | head -n 12 | sed 's/^/    /'
+			# awk, а не grep|head: head закрывает трубу, grep ловит SIGPIPE,
+			# и при pipefail весь прогон падал с rc=2 сразу после первого шага
+			# (прогон 53180767114: дошёл только до ступени 0).
+			awk '/заголовок=|Thread 1 \(|^#[0-9]+ /{print "    " $0; if (++n==12) exit}' \
+				"ladder-${step}-diag.txt" || true
 		fi
 	} >> "${LADDER_REPORT}"
 
