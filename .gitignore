@@ -44,3 +44,6 @@ manifest.xml
 /libs/
 /load.out
 /out.txt
+
+# Клонируется в CI (шаг «RE-flex»), в индексе не хранится
+/RE-flex

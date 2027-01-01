@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
       # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
@@ -45,7 +45,7 @@ jobs:
       # прогонами: скрипт сборки пропускает уже готовые шаги.
       - name: Кэш зависимостей
         id: deps-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -83,7 +83,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Версия = база из VERSION + номер прогона, как 1.3.9.{build} в AppVeyor.
       - name: Версия сборки
@@ -100,7 +100,7 @@ jobs:
           echo "::notice::версия сборки $version"
 
       - name: Кэш зависимостей
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -130,7 +130,7 @@ jobs:
       # вторым путём: if-no-files-found ругается лишь тогда, когда не нашлось
       # ни одного файла, а сборка без .debug и раньше была допустима.
       - name: Выгрузка Linux-библиотеки
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: linux-bin-${{ matrix.arch }}
           if-no-files-found: error
@@ -154,7 +154,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Версия = база из VERSION + номер прогона, как 1.3.9.{build} в AppVeyor.
       - name: Версия сборки
@@ -175,7 +175,7 @@ jobs:
       # но лежат в том же кэше — раскладывать его по частям смысла нет.
       - name: Кэш зависимостей
         id: deps-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -201,13 +201,13 @@ jobs:
       # Обе ноги сборки выгружают .so по своим каталогам, поэтому распаковка
       # сохраняет раскладку bin32/bin64, которую ждёт упаковка ниже.
       - name: Забрать Linux-библиотеки (Lin32)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: linux-bin-32
           path: bin32
 
       - name: Забрать Linux-библиотеки (Lin64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: linux-bin-64
           path: bin64
@@ -267,7 +267,7 @@ jobs:
 
       - name: Выгрузка отчёта юнит-тестов
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ctest-linux
           if-no-files-found: warn
@@ -375,7 +375,7 @@ jobs:
           timeout -k 5 60 ./check_addin_load "$lib" || on_error
 
       - name: Выгрузка Linux-артефакта
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: linux-addin
           path: AddIn.zip
@@ -389,10 +389,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Забрать Linux-артефакт
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: linux-addin
           path: linux-addin
@@ -413,7 +413,7 @@ jobs:
       # версию ветки, дальше берём из кэша.
       - name: Кэш платформы
         id: platform-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/1c/dist
           key: p1c-linux-${{ steps.platform.outputs.sha }}
@@ -475,7 +475,7 @@ jobs:
 
       - name: Выгрузка артефактов
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: linux-autotest
           if-no-files-found: warn
@@ -513,7 +513,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Версия считается так же, как в job'е linux (VERSION + номер прогона):
       # job'ы идут параллельно, и needs.linux.outputs здесь ещё не существует.
@@ -538,7 +538,7 @@ jobs:
       # при обычной правке кода все шаги сборки зависимостей пропускаются.
       - name: Кэш зависимостей
         id: deps-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -631,7 +631,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # manifest.ps1 пишет version.h — его читает компилятор.
       - name: version.h
@@ -639,7 +639,7 @@ jobs:
         run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
 
       - name: Кэш зависимостей
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -663,7 +663,7 @@ jobs:
 
       # Путь сохраняется: упаковщик ждёт dll в bin32\Release и bin64\Release.
       - name: Выгрузка Windows-библиотеки
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-bin-${{ matrix.arch }}
           if-no-files-found: error
@@ -681,14 +681,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: version.h
         shell: cmd
         run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
 
       - name: Кэш зависимостей
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             opencv-x32
@@ -724,7 +724,7 @@ jobs:
 
       - name: Выгрузка отчёта юнит-тестов
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ctest-windows
           if-no-files-found: warn
@@ -740,22 +740,22 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Забрать Linux-артефакт
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: linux-addin
           path: linux-addin
 
       - name: Забрать Windows-библиотеки (Win32)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: windows-bin-32
           path: win-bin-32
 
       - name: Забрать Windows-библиотеки (Win64)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: windows-bin-64
           path: win-bin-64
@@ -799,7 +799,7 @@ jobs:
 
       - name: Кэш платформы 1С
         id: platform-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: bin
           key: p1c-win-8.3.27-${{ steps.platform.outputs.sha }}
@@ -1075,7 +1075,7 @@ jobs:
       # расширениями — так они и выглядят в списке артефактов прогона.
       - name: Выгрузка AddIn.zip
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: AddIn.zip
           if-no-files-found: warn
@@ -1085,7 +1085,7 @@ jobs:
       # поэтому для Debug.zip отсутствие файлов — предупреждение, а не ошибка.
       - name: Выгрузка Debug.zip
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Debug.zip
           if-no-files-found: warn
@@ -1093,7 +1093,7 @@ jobs:
 
       - name: Выгрузка внешней обработки
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ env.PROJECT_NAME }}.epf
           if-no-files-found: warn
@@ -1103,7 +1103,7 @@ jobs:
       # должны смешиваться с тем, что публикуется в релиз.
       - name: Выгрузка логов
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: windows-logs
           if-no-files-found: warn
@@ -1145,10 +1145,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Забрать Linux-артефакт
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: linux-addin
           path: linux-addin
@@ -1197,10 +1197,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Забрать артефакт сборки
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: AddIn.zip
           path: artifacts
