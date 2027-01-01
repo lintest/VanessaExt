@@ -33,16 +33,36 @@ MESSAGES = []
 OUTPUT_DIR = "."
 
 
+def merged_tests():
+    """Свернуть поток обновлений в итоговый список тестов.
+
+    Форма отправляет на /api/tests не только финальный результат, но и запись
+    с outcome=Running в момент старта теста. AppVeyor такие записи обновлял по
+    имени теста, поэтому в отчёте на каждый тест была одна строка. Здесь
+    делаем то же самое: порядок — по первому появлению, результат — последний
+    присланный.
+    """
+    order = []
+    by_name = {}
+    for test in TESTS:
+        name = test.get("testName")
+        if name not in by_name:
+            order.append(name)
+        by_name[name] = test
+    return [by_name[name] for name in order]
+
+
 def flush_report():
     """Переписать отчёты на диск. Вызывается после каждого запроса."""
-    report = {"tests": TESTS, "messages": MESSAGES}
+    tests = merged_tests()
+    report = {"tests": tests, "messages": MESSAGES}
     path = os.path.join(OUTPUT_DIR, "tests-report.json")
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, ensure_ascii=False, indent=2)
 
     path = os.path.join(OUTPUT_DIR, "tests-report.log")
     with open(path, "w", encoding="utf-8") as handle:
-        for test in TESTS:
+        for test in tests:
             handle.write("%-8s %s (%s мс)\n" % (
                 test.get("outcome", "?"),
                 test.get("testName", "?"),
@@ -55,8 +75,8 @@ def flush_report():
             if message.get("details"):
                 handle.write("         %s\n" % message["details"])
 
-        failed = [test for test in TESTS if test.get("outcome") != "Passed"]
-        handle.write("\nтестов: %d, провалено: %d\n" % (len(TESTS), len(failed)))
+        failed = [test for test in tests if test.get("outcome") != "Passed"]
+        handle.write("\nтестов: %d, провалено: %d\n" % (len(tests), len(failed)))
 
 
 class Handler(BaseHTTPRequestHandler):
