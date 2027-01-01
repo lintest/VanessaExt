@@ -87,11 +87,16 @@ cd VanessaExt
 прогона: `1.4.0.<run_number>`. Для job'а windows нужен секрет репозитория
 `KEY_1CV8T` — пароль к архиву платформы в `lintest/tools1c`.
 
-Автотест запускает внешнюю обработку `Example/Forms/AppVeyor`, а та при открытии
-читает `app_port.txt` и отправляет результаты по протоколу AppVeyor API (так она
-написана, и код 1С при переносе CI не менялся). Внешнего API на раннере нет,
-поэтому поднимается локальный приёмник `scripts/ci-results-stub.py`; он же пишет
-`tests-report.json` и `tests-report.log` в артефакты.
+Автотест запускает внешнюю обработку `Example/Forms/AppVeyor`, а та по ходу
+прогона пишет рядом с собой `tests-report.jsonl` — поток JSON-объектов, по
+записи на старт и на результат каждого теста (`outcome=Running`, затем
+`Passed`/`Failed`), плюс сообщения. Файл дописывается, поэтому отчёт уцелевает,
+даже если клиента прибьют по таймауту или он упадёт посередине прогона.
+По-тестовую картину даёт `scripts/ci-tests-report.py`: он сворачивает записи по
+имени теста и строит JUnit XML и markdown-таблицу для `GITHUB_STEP_SUMMARY`.
+Отдельного API для результатов тестов, как в AppVeyor, в GitHub Actions нет —
+JUnit XML и сводка шага его заменяют, поэтому HTTP-приёмник
+(`scripts/ci-results-stub.py`) и `app_port.txt` больше не нужны.
 
 Единственный контур CI — GitHub Actions (`.github/workflows/build.yml`). Раньше
 параллельно работал AppVeyor (`appveyor.yml`), он удалён: его шаги перенесены в
@@ -120,8 +125,8 @@ powershell -File scripts\build-epf-local.ps1
    `-AddIn <путь>`, уже лежащий макет (если это настоящий zip с `manifest.xml`),
    артефакт `AddIn.zip` из свежего прогона `build.yml` (нужен `GITHUB_TOKEN`);
 4. собирает `VanessaExt.epf` из `Example.xml`;
-5. поднимает `scripts/ci-results-stub.py`, прогоняет `/C autotest`, ждёт
-   `success.txt` и печатает сводку из `tests-report.log`.
+5. прогоняет `/C autotest`; отчёт `tests-report.jsonl` пишет сама обработка,
+   сводку и JUnit собирает `scripts/ci-tests-report.py` (тот же, что в CI).
 
 Без шага 3 макет остаётся пустышкой (122 байта), и обработка открывается с
 `trace.log`: «библиотека рядом с обработкой: нет», «Подключение завершено:
@@ -180,10 +185,10 @@ WIN32 и запускает `notepad.exe` на изолированном раб
 ```bash
 python3 scripts/ci-tests-report.py --format junit --input junit.xml \
   --summary tests-summary.md --title "C++ юнит-тесты"
-python3 scripts/ci-tests-report.py --format appveyor --input tests-report.json \
+python3 scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl \
   --junit junit-1c.xml --summary tests-summary.md --title "Автотесты 1С"
-# --format appveyor — это имя формата данных (протокол публикации AppVeyor API),
-# а не ссылка на CI; входной файл пишет scripts/ci-results-stub.py
+# tests-report.jsonl пишет сама обработка Example/Forms/AppVeyor;
+# --format appveyor оставлен синонимом для старых командных строк
 ```
 
 Сборка библотеки [**boost**](https://www.boost.org/doc/libs/1_72_0/more/getting_started/windows.html#prepare-to-use-a-boost-library-binary) для Windows

@@ -361,14 +361,11 @@ run_designer LoadExternalDataProcessor "${bin}" DESIGNER "/F${DB}" \
 # Всё, что добавлялось сверх этого (форма-прослойка, ОбеспечитьПользователяИБ,
 # запуск формы из ПриНачалеРаботыСистемы), только добавляло зависания —
 # прогоны 51348903985 и 51354853521 вставали до открытия любой формы.
-log "Приёмник результатов тестов"
-rm -f app_port.txt success.txt
-python3 scripts/ci-results-stub.py > stub.log 2>&1 &
-stub_pid=$!
+log "Отчёт по тестам: tests-report.jsonl пишет сама обработка"
+rm -f success.txt tests-report.jsonl
 
 cleanup() {
 	stop_dismisser 2>/dev/null || true
-	kill "${stub_pid}" 2>/dev/null || true
 	pkill -f 1cv8 2>/dev/null || true
 	# conf.cfg возвращаем в исходное состояние: правка нужна только этому прогону.
 	if [ "${CONF_RESTORE:-0}" = "1" ] && [ -f "${WORKDIR}/conf.cfg.orig" ]; then
@@ -378,11 +375,10 @@ cleanup() {
 trap cleanup EXIT
 
 for _ in $(seq 1 30); do
-	[ -f app_port.txt ] && break
+	[ -f addin_path.txt ] && break
 	sleep 1
 done
-[ -f app_port.txt ] || { cat stub.log; fail "приёмник не поднялся"; }
-log "порт приёмника: $(cat app_port.txt)"
+log "библиотека: $(cat addin_path.txt 2>/dev/null)"
 
 # GTK/WebKit нужна сессионная шина D-Bus: без неё старт клиента может
 # зависнуть на инициализации, так и не создав главное окно.
@@ -736,8 +732,8 @@ if [ ! -f success.txt ]; then
 		grep -E 'not found' addin-ldd.txt 2>/dev/null || echo нет
 		echo "--- registry.xml ---"
 		head -c 200 "${HOME}/.1cv8t/1C/1cv8t/ExtCompT/registry.xml" 2>/dev/null || echo нет
-		echo "--- отчёт приёмника ---"
-		cat tests-report.log 2>/dev/null || echo 'нет tests-report.log'
+		echo "--- отчёт по тестам ---"
+		cat tests-report.jsonl 2>/dev/null || echo 'нет tests-report.jsonl'
 	} > ci-failure-report.txt 2>&1
 	annotate error "$(cat ci-failure-report.txt)"
 	echo '--- сводка для аннотации ---'
@@ -755,4 +751,4 @@ fi
 
 log "Автотест пройден"
 annotate notice "linux-test: тесты пройдены, библиотека $(cat addin_path.txt 2>/dev/null)"
-cat tests-report.log 2>/dev/null || true
+cat tests-report.jsonl 2>/dev/null || true

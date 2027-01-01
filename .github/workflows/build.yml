@@ -302,13 +302,14 @@ jobs:
         run: bash scripts/ci-linux-test.sh
 
       # По-тестовый отчёт: JUnit XML (его понимают любые CI-просмотрщики) и
-      # таблица «тест / исход / длительность» в сводку прогона — как вкладка
-      # Tests в AppVeyor. if: always(), потому что отчёт нужен и при падении.
+      # таблица «тест / исход / длительность» в сводку прогона. Источник —
+      # tests-report.jsonl, который пишет сама обработка. if: always(),
+      # потому что отчёт нужен и при падении.
       - name: Отчёт по тестам
         if: always()
         run: |
-          python3 scripts/ci-tests-report.py --format appveyor \
-            --input tests-report.json --junit junit-1c-linux.xml \
+          python3 scripts/ci-tests-report.py --format jsonl \
+            --input tests-report.jsonl --junit junit-1c-linux.xml \
             --summary tests-summary.md --title 'Автотесты 1С (Linux)'
           if [ -f tests-summary.md ]; then
             cat tests-summary.md >> "$GITHUB_STEP_SUMMARY"
@@ -348,8 +349,7 @@ jobs:
           name: linux-autotest
           if-no-files-found: warn
           path: |
-            tests-report.json
-            tests-report.log
+            tests-report.jsonl
             junit-1c-linux.xml
             tests-summary.md
             autotest.log
@@ -369,7 +369,6 @@ jobs:
             platform-logs
             example.log
             designer-*.log
-            stub.log
             success.txt
 
   windows:
@@ -652,26 +651,6 @@ jobs:
           Write-Host '--- conf.cfg ---'
           Get-Content $cfg.FullName
 
-      # Форма Example/Forms/AutotestRun при открытии читает app_port.txt и шлёт
-      # результаты в API AppVeyor (протокол публикации остался прежним).
-      # На раннере GitHub API нет — поднимаем локальный приёмник и отдаём его
-      # порт через тот же файл. Код 1С не меняем.
-      - name: Приёмник результатов тестов
-        shell: pwsh
-        run: |
-          $stub = Start-Process python -ArgumentList 'scripts/ci-results-stub.py' -PassThru `
-            -RedirectStandardOutput 'stub.log' -RedirectStandardError 'stub.err'
-          $stub.Id | Set-Content 'stub.pid'
-          for ($i = 0; $i -lt 30; $i++) {
-            if (Test-Path 'app_port.txt') { break }
-            Start-Sleep -Seconds 1
-          }
-          if (-not (Test-Path 'app_port.txt')) {
-            Get-Content 'stub.err' -ErrorAction SilentlyContinue
-            throw 'приёмник результатов не поднялся'
-          }
-          Write-Host "приёмник слушает порт $(Get-Content app_port.txt)"
-
       # Шаг блокирующий: провал тестов валит прогон (раньше в AppVeyor было
       # if (!(Test-Path success.txt)) { throw }). На хостинговом windows-раннере
       # нет гарантированной интерактивной сессии — это осознанный риск.
@@ -767,7 +746,7 @@ jobs:
               Write-Host ("   {0} pid={1} cpu={2:N1} окно='{3}'" -f `
                 $_.ProcessName, $_.Id, $_.CPU, $_.MainWindowTitle)
             }
-            foreach ($f in 'autotest.log', 'autotest.err.log', 'autotest.out', 'tests-report.log') {
+            foreach ($f in 'autotest.log', 'autotest.err.log', 'autotest.out', 'tests-report.jsonl') {
               Write-Host "   --- $f ---"
               Get-Content $f -Tail 12 -ErrorAction SilentlyContinue
             }
@@ -792,8 +771,8 @@ jobs:
           $client.WaitForExit()
           Write-Host "код возврата клиента: $($client.ExitCode)"
           if (-not (Test-Path 'success.txt')) {
-            Write-Host '--- отчёт приёмника ---'
-            Get-Content 'tests-report.log' -ErrorAction SilentlyContinue
+            Write-Host '--- отчёт по тестам ---'
+            Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
             Write-Host '--- вывод клиента ---'
             Get-Content 'autotest.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
             Write-Host '--- ошибки клиента ---'
@@ -817,7 +796,7 @@ jobs:
           }
           Write-Host 'автотест пройден'
 
-      - name: Остановить приёмник
+      - name: Вернуть conf.cfg
         if: always()
         shell: pwsh
         run: |
@@ -825,20 +804,15 @@ jobs:
           if ((Test-Path 'conf.cfg.orig') -and (Test-Path 'conf_cfg_path.txt')) {
             Copy-Item 'conf.cfg.orig' (Get-Content 'conf_cfg_path.txt' -Raw).Trim() -Force
           }
-          if (Test-Path 'stub.pid') {
-            Stop-Process -Id (Get-Content 'stub.pid') -Force -ErrorAction SilentlyContinue
-            Remove-Item 'stub.pid' -Force -ErrorAction SilentlyContinue
-          }
-          Get-Content 'stub.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
-          Get-Content 'tests-report.log' -ErrorAction SilentlyContinue
+          Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
 
-      # По-тестовый отчёт: JUnit XML и таблица в сводку прогона, как вкладка
-      # Tests в AppVeyor. if: always() — отчёт нужен и при падении.
+      # По-тестовый отчёт: JUnit XML и таблица в сводку прогона.
+      # if: always() — отчёт нужен и при падении.
       - name: Отчёт по тестам
         if: always()
         shell: pwsh
         run: |
-          python scripts/ci-tests-report.py --format appveyor --input tests-report.json `
+          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
             --junit junit-1c-windows.xml --summary tests-summary.md --title 'Автотесты 1С (Windows)'
           if (Test-Path tests-summary.md) {
             Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
@@ -883,11 +857,9 @@ jobs:
           name: windows-logs
           if-no-files-found: warn
           path: |
-            tests-report.json
-            tests-report.log
+            tests-report.jsonl
             junit-1c-windows.xml
             tests-summary.md
-            stub.log
             autotest.log
             autotest.err.log
             autotest.out

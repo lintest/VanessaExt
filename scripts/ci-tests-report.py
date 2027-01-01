@@ -8,15 +8,16 @@ markdown-таблицу для GITHUB_STEP_SUMMARY — чтобы итог «30 
 прямо на странице прогона.
 
 Два источника:
-  * appveyor — tests-report.json, который пишет scripts/ci-results-stub.py
-    во время прогона автотестов в клиенте 1С. Имя формата — по протоколу,
-    который реализует форма Example/Forms/AutotestRun (AppVeyor API); к CI
-    это отношения не имеет;
+  * jsonl — tests-report.jsonl, который форма Example/Forms/AppVeyor пишет
+    прямо во время прогона автотестов в клиенте 1С (одна строка JSON на
+    результат). Раньше это был HTTP-приёмник под протокол API AppVeyor, но
+    такого API у GitHub Actions нет: по-тестовую картину здесь даёт JUnit XML
+    плюс GITHUB_STEP_SUMMARY, оба строятся из этого файла;
   * junit — файл, который создаёт `ctest --output-junit` для C++ юнит-тестов.
 
 Запуск:
-    python3 scripts/ci-tests-report.py --format appveyor \
-        --input tests-report.json --junit junit-1c.xml \
+    python3 scripts/ci-tests-report.py --format jsonl \
+        --input tests-report.jsonl --junit junit-1c.xml \
         --summary tests-summary.md --title "Автотесты 1С (Linux)"
     python3 scripts/ci-tests-report.py --format junit \
         --input ctest-junit.xml --summary ctest-summary.md \
@@ -64,36 +65,80 @@ def escape_markdown(text):
     return str(text).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
 
 
-def load_appveyor(path):
-    """Прочитать tests-report.json и привести к общему виду.
+def iter_records(path):
+    """Развернуть входной файл в поток записей.
 
-    Формат пишет scripts/ci-results-stub.py:
-        {"tests": [{"testName", "outcome", "durationMilliseconds", ...}],
-         "messages": [{"category", "message", "details"}]}
+    Форма пишет отчёт через ЗаписатьJSON, а тот выдаёт объект в несколько строк
+    с отступами, поэтому формат — не строгий JSON Lines, а поток JSON-объектов
+    подряд (допустимы любые пробелы между ними). Разбираем его raw_decode,
+    а не построчно: тогда разметка файла со стороны 1С может меняться, а
+    читатель останется рабочим. Оборванная последняя запись (клиент убили
+    в момент записи) отбрасывается — остальной отчёт сохраняется.
+
+    Дополнительно понимается старый tests-report.json
+    ({"tests": [...], "messages": [...]}), который писал удалённый приёмник:
+    старые артефакты должны читаться.
     """
-    with open(path, encoding="utf-8") as handle:
-        report = json.load(handle)
+    with open(path, encoding="utf-8-sig") as handle:
+        text = handle.read()
 
-    tests = []
-    for item in report.get("tests") or []:
-        tests.append({
-            "name": item.get("testName") or item.get("name") or "?",
+    decoder = json.JSONDecoder()
+    index, length = 0, len(text)
+    while index < length:
+        while index < length and text[index] in " \t\r\n,":
+            index += 1
+        if index >= length:
+            break
+        try:
+            item, end = decoder.raw_decode(text, index)
+        except ValueError:
+            break
+        index = end
+        if not isinstance(item, dict):
+            continue
+        if "tests" in item or "messages" in item:
+            for sub in item.get("tests") or []:
+                yield dict(sub, type=sub.get("type") or "test")
+            for sub in item.get("messages") or []:
+                yield dict(sub, type="message")
+            continue
+        yield item
+
+
+def load_jsonl(path):
+    """Прочитать отчёт прогона и свернуть записи по имени теста.
+
+    На старте каждого теста пишется outcome=Running, в конце — Passed или
+    Failed. В итог идёт последняя запись, порядок — по первому появлению:
+    так же вёл себя AppVeyor, который обновлял запись по имени теста.
+    """
+    order = []
+    by_name = {}
+    messages = []
+
+    for item in iter_records(path):
+        kind = (item.get("type") or "").strip().lower()
+        if kind == "message" or (not kind and "message" in item and "testName" not in item):
+            text = item.get("message") or ""
+            details = item.get("details") or ""
+            if details:
+                text = "%s\n%s" % (text, details)
+            messages.append("[%s] %s" % (item.get("category") or "?", text))
+            continue
+
+        name = item.get("testName") or item.get("name") or "?"
+        if name not in by_name:
+            order.append(name)
+        by_name[name] = {
+            "name": name,
             "classname": item.get("className") or item.get("suiteName") or "",
             "status": classify(item.get("outcome")),
             "outcome": item.get("outcome") or "",
             "seconds": float(item.get("durationMilliseconds") or 0) / 1000.0,
             "message": item.get("ErrorMessage") or "",
-        })
+        }
 
-    messages = []
-    for item in report.get("messages") or []:
-        text = item.get("message") or ""
-        details = item.get("details") or ""
-        if details:
-            text = "%s\n%s" % (text, details)
-        messages.append("[%s] %s" % (item.get("category") or "?", text))
-
-    return tests, messages
+    return [by_name[name] for name in order], messages
 
 
 def load_junit(path):
@@ -223,11 +268,12 @@ def main():
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--format", required=True, choices=("appveyor", "junit"),
-                        help="источник отчёта: tests-report.json или JUnit XML")
+    parser.add_argument("--format", required=True, choices=("jsonl", "appveyor", "junit"),
+                        help="источник отчёта: tests-report.jsonl или JUnit XML "
+                             "(appveyor — устаревшее имя того же формата jsonl)")
     parser.add_argument("--input", required=True, help="входной файл отчёта")
     parser.add_argument("--title", required=True, help="заголовок сводки")
-    parser.add_argument("--junit", help="куда записать JUnit XML (для --format appveyor)")
+    parser.add_argument("--junit", help="куда записать JUnit XML (для --format jsonl)")
     parser.add_argument("--summary", help="куда записать markdown-сводку")
     args = parser.parse_args()
 
@@ -242,8 +288,8 @@ def main():
                     args.title, args.input))
         return 0
 
-    if args.format == "appveyor":
-        tests, messages = load_appveyor(args.input)
+    if args.format in ("jsonl", "appveyor"):
+        tests, messages = load_jsonl(args.input)
     else:
         tests, messages = load_junit(args.input)
 

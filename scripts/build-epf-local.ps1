@@ -10,8 +10,9 @@
       2. AddIn.zip (Win32/Win64 .dll + manifest.xml) кладётся в макет
          Example/Templates/VanessaExt/Ext/Template.bin;
       3. LoadExternalDataProcessorOrReportFromFiles Example.xml -> VanessaExt.epf;
-      4. приёмник scripts/ci-results-stub.py (он же пишет app_port.txt),
-         запуск 1cv8ct.exe ENTERPRISE ... /C autotest, ожидание success.txt.
+      4. прогон 1cv8ct.exe ENTERPRISE ... /C autotest; обработка сама пишет
+         tests-report.jsonl рядом с собой, сводку строит
+         scripts/ci-tests-report.py (тот же, что в CI).
 
     Без шага 2 макет остаётся пустышкой (122 байта), обработка открывается с
     сообщением «библиотека рядом с обработкой: нет» и «Подключение завершено:
@@ -302,55 +303,34 @@ if ($SkipTests) {
 }
 
 # ---------------------------------------------------------------- автотест
-$stub = Join-Path $root 'scripts\ci-results-stub.py'
-if (-not (Test-Path $stub)) { Fail "нет приёмника результатов: $stub" }
-
 $python = (Get-Command python -ErrorAction SilentlyContinue)
 if (-not $python) { $python = (Get-Command py -ErrorAction SilentlyContinue) }
-if (-not $python) { Fail 'не найден python (нужен для scripts/ci-results-stub.py)' }
+if (-not $python) { Fail 'не найден python (нужен для scripts/ci-tests-report.py)' }
 
-$appPort = Join-Path $root 'app_port.txt'
 $success = Join-Path $root 'success.txt'
 $trace = Join-Path $root 'trace.log'
-$report = Join-Path $root 'tests-report.log'
-$stubLog = Join-Path $env:TEMP 'vanessaext-stub.log'
+$report = Join-Path $root 'tests-report.jsonl'
+$reportSummary = Join-Path $root 'tests-summary.md'
 
-foreach ($stale in @($appPort, $success, $trace, $report)) {
+foreach ($stale in @($success, $trace, $report, $reportSummary)) {
     if (Test-Path $stale) { Remove-Item $stale -Force }
 }
 
-Write-Step 'Поднимаю приёмник результатов'
-$stubProcess = Start-Process -FilePath $python.Source `
-    -ArgumentList @($stub, '--output-dir', $root) `
-    -PassThru -WindowStyle Hidden -RedirectStandardOutput $stubLog
+Write-Step 'Прогон автотестов (/C autotest)'
+$clientArgs = @(
+    'ENTERPRISE', '/LRU', "/F$Database",
+    '/Execute', $epf, '/C', 'autotest',
+    '/Out', (Join-Path $env:TEMP 'vanessaext-client.txt'),
+    '/DisableStartupDialogs', '/DisableStartupMessages'
+)
+$client = Start-Process -FilePath $thin -ArgumentList $clientArgs -PassThru
 
-try {
-    $deadline = (Get-Date).AddSeconds(30)
-    while (-not (Test-Path $appPort)) {
-        if ((Get-Date) -gt $deadline) { Fail "приёмник не создал app_port.txt (см. $stubLog)" }
-        Start-Sleep -Milliseconds 300
-    }
-    Write-Host "   порт: $((Get-Content $appPort -Raw).Trim())"
-
-    Write-Step 'Прогон автотестов (/C autotest)'
-    $clientArgs = @(
-        'ENTERPRISE', '/LRU', "/F$Database",
-        '/Execute', $epf, '/C', 'autotest',
-        '/Out', (Join-Path $env:TEMP 'vanessaext-client.txt'),
-        '/DisableStartupDialogs', '/DisableStartupMessages'
-    )
-    $client = Start-Process -FilePath $thin -ArgumentList $clientArgs -PassThru
-
-    $deadline = (Get-Date).AddSeconds($TestTimeoutSec)
-    while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $success) -or $client.HasExited) { break }
-        Start-Sleep -Milliseconds 500
-    }
-
-    if (-not $client.HasExited) { $client.Kill() }
-} finally {
-    if (-not $stubProcess.HasExited) { $stubProcess.Kill() }
+$deadline = (Get-Date).AddSeconds($TestTimeoutSec)
+while ((Get-Date) -lt $deadline) {
+    if ((Test-Path $success) -or $client.HasExited) { break }
+    Start-Sleep -Milliseconds 500
 }
+if (-not $client.HasExited) { $client.Kill() }
 
 Write-Step 'trace.log'
 if (Test-Path $trace) {
@@ -359,19 +339,24 @@ if (Test-Path $trace) {
     Write-Host '   нет trace.log — клиент не дошёл до кода обработки' -ForegroundColor Yellow
 }
 
-Write-Step 'tests-report.log'
+Write-Step 'tests-report.jsonl'
 if (Test-Path $report) {
-    # Файлы пишет 1С и приёмник в UTF-8, а Get-Content в PowerShell 5.1 по
-    # умолчанию читает ANSI — без -Encoding UTF8 кириллица превращается в кракозябры.
-    $lines = Get-Content $report -Encoding UTF8
-    $failed = @($lines | Where-Object { $_ -match '^(Failed|Error|Running)\s' })
+    # Отчёт пишет сама обработка (JSON Lines). Сводку и JUnit собирает тот же
+    # скрипт, что и в CI — чтобы локальный и конвейерный результат считались
+    # одинаково.
+    & $python.Source (Join-Path $root 'scripts\ci-tests-report.py') `
+        --format jsonl --input $report `
+        --junit (Join-Path $root 'junit-1c-local.xml') `
+        --summary $reportSummary --title "Автотесты 1С ($project)"
+
+    $failed = @(Get-Content $report -Encoding UTF8 |
+        Where-Object { $_ -match '"outcome"\s*:\s*"(Failed|Error)"' })
     if ($failed.Count -gt 0) {
         Write-Host '   проваленные:' -ForegroundColor Red
         $failed | ForEach-Object { Write-Host "   $_" -ForegroundColor Red }
     }
-    Write-Host "   $($lines[-1])"
 } else {
-    Write-Host '   нет tests-report.log — тесты не стартовали' -ForegroundColor Yellow
+    Write-Host '   нет tests-report.jsonl — тесты не стартовали' -ForegroundColor Yellow
 }
 
 if (-not (Test-Path $success)) {

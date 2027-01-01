@@ -30,7 +30,10 @@ manifest.xml
 *.epf
 /app_port.txt
 /success.txt
+/tests-report.jsonl
 /tests-report.json
+/tests-summary.md
+/junit-1c*.xml
 /stub.pid
 *.o
 *.d
