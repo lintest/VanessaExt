@@ -158,9 +158,18 @@ if ($client.ExitCode -ne 0) {
 # вердикт: процесс умирает при разрушении уже ПОСЛЕ прогона (в прогоне
 # 120 — 0xC0000005 при 33 пройденных тестах). Судьбу шага решает
 # машинный отчёт ниже.
-if ($client.ExitCode -ne 0 -or -not (Test-Path 'success.txt')) {
-  Write-Host '--- аварийное завершение клиента ---'
-  Write-Host "код возврата клиента: $($client.ExitCode)"
+# success.txt не создаётся и при обычном провале теста, поэтому
+# «аварийным завершением» считаем только ненулевой код возврата —
+# иначе каждый красный прогон выглядит как краш.
+$crashed = $client.ExitCode -ne 0
+if ($crashed -or -not (Test-Path 'success.txt')) {
+  if ($crashed) {
+    Write-Host '--- аварийное завершение клиента ---'
+    Write-Host "код возврата клиента: $($client.ExitCode)"
+  }
+  else {
+    Write-Host '--- тесты не прошли: success.txt не создан ---'
+  }
   Write-Host "success.txt: $(Test-Path 'success.txt')"
   Write-Host '--- отчёт по тестам ---'
   Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
@@ -170,12 +179,18 @@ if ($client.ExitCode -ne 0 -or -not (Test-Path 'success.txt')) {
   Get-Content 'autotest.err.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
   Write-Host '--- trace.log (маркеры формы) ---'
   Get-Content 'trace.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
-  Write-Host '--- журнал Application: faulting module ---'
-  Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001;
-    StartTime = $started } -ErrorAction SilentlyContinue |
-    Select-Object -First 3 | ForEach-Object { $_.Message }
-  # warning, а не error: падение при выходе само по себе не делает
-  # результат тестов ложным. Но молчать о нём нельзя — дефект открыт.
+  # Журнал Application нужен только когда он не пустой: заголовок без
+  # содержимого читается как «есть faulting module» и уводит разбор в сторону.
+  $faults = @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001;
+    StartTime = $started } -ErrorAction SilentlyContinue)
+  if ($faults.Count -gt 0) {
+    Write-Host '--- журнал Application: faulting module ---'
+    $faults | Select-Object -First 3 | ForEach-Object { $_.Message }
+  }
+}
+# warning, а не error: падение при выходе само по себе не делает
+# результат тестов ложным. Но молчать о нём нельзя — дефект открыт.
+if ($crashed) {
   $msg = "клиент 1С завершился с кодом $($client.ExitCode), success.txt: " +
     "$(Test-Path 'success.txt') — см. trace.log и артефакт windows-crash"
   Write-Host "::warning::$($msg -replace '%', '%25')"
