@@ -36,17 +36,25 @@ import xml.etree.ElementTree as ET
 
 PASSED = {"passed", "pass", "success", "succeeded"}
 FAILED = {"failed", "fail", "failure", "error", "errored"}
+RUNNING = {"running"}
 SKIPPED = {"ignored", "skipped", "notexecuted", "pending", "disabled"}
 
 
 def classify(outcome):
-    """Нормализовать исход к одному из passed/failed/skipped."""
+    """Нормализовать исход к одному из passed/failed/skipped.
+
+    Running — это не «пройдено». Форма пишет outcome=Running на старте каждого
+    теста и перезаписывает его на Passed/Failed в конце. Если запись осталась
+    Running, тест не дошёл до конца: клиент упал в нативном коде, его снял
+    таймаут шага или процесс прибили. Раньше такой исход считался passed,
+    и прогон с аварийным завершением клиента (0xC0000005) выглядел зелёным.
+    """
     value = (outcome or "").strip().lower()
-    if value in FAILED:
-        return "failed"
+    if value in PASSED:
+        return "passed"
     if value in SKIPPED:
         return "skipped"
-    return "passed"
+    return "failed"
 
 
 def human_duration(seconds):
@@ -135,7 +143,11 @@ def load_jsonl(path):
             "status": classify(item.get("outcome")),
             "outcome": item.get("outcome") or "",
             "seconds": float(item.get("durationMilliseconds") or 0) / 1000.0,
-            "message": item.get("ErrorMessage") or "",
+            "message": item.get("ErrorMessage") or (
+                "тест не завершился: в отчёте только outcome=%s" % (item.get("outcome") or "?")
+                if (item.get("outcome") or "").strip().lower() not in PASSED | FAILED | SKIPPED
+                else ""
+            ),
         }
 
     return [by_name[name] for name in order], messages
