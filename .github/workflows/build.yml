@@ -1,0 +1,1401 @@
+name: build
+
+# Основная сборка VanessaExt: Linux-компонента в контейнере ubuntu:18.04,
+# Windows-компонента на MSVC, внешняя обработка .epf, GUI-автотест в тонком
+# клиенте 1С и черновик релиза на master.
+#
+# Единственный контур CI. AppVeyor (appveyor.yml) удалён — его шаги перенесены
+# сюда. GUI-автотест в клиенте 1С требует окна, а на хостинговом windows-раннере
+# интерактивная сессия не гарантирована: это осознанный риск, при флаках правим
+# шаги джобы, а не возвращаем второй CI.
+on:
+  push:
+    branches: [develop, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Новый пуш в ту же ветку отменяет предыдущий прогон.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PROJECT_NAME: VanessaExt
+
+jobs:
+  # Зависимости Linux собираются ОДИН раз и кладутся в кэш: дальше две
+  # параллельные сборки (Lin32, Lin64) и упаковка только восстанавливают его.
+  # Симметрично windows-deps — иначе промах кэша означал бы одновременную
+  # сборку OpenCV и Boost на обоих раннерах: дольше и вдвое больше диска.
+  linux-deps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # .ps1 обязаны лежать в UTF-8 с BOM: Windows PowerShell 5.1 читает файл без
+      # BOM как ANSI, и кириллица в комментариях ломает разбор. Именно так в
+      # прогоне 122 упал шаг «version.h» во всех windows-джобах: manifest.ps1
+      # оказался без BOM после правки. Проверка стоит первой и дешёвая — упасть
+      # за секунды лучше, чем после сборки зависимостей.
+      - name: BOM в .ps1
+        run: |
+          set -e
+          fail=0
+          for f in $(git ls-files '*.ps1'); do
+            if [ "$(head -c 3 "$f" | od -An -tx1 | tr -d ' \n')" != "efbbbf" ]; then
+              echo "::error file=$f::нет BOM — .ps1 должен быть в UTF-8 with BOM"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
+      # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
+      # который монтируется в контейнер, поэтому их можно кэшировать между
+      # прогонами: скрипт сборки пропускает уже готовые шаги.
+      - name: Кэш зависимостей
+        id: deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            opencv-4.5.2/3rdparty
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            RE-flex
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # ubuntu:18.04 + gcc-7 — это и есть ABI-базовая линия артефакта
+      # (glibc 2.27 / GLIBCXX 3.4.25). Менять образ нельзя: на более свежем
+      # окружении .so потребует GLIBC_2.28+ и не загрузится на 18.04/20.04.
+      # Аргумент `deps` — собираются только зависимости, без компоненты.
+      - name: Сборка зависимостей
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh deps"
+
+  # Компиляция Linux-компоненты: matrix даёт два независимых раннера, Lin32 и
+  # Lin64 собираются одновременно, а не подряд — как Win32/Win64 у Windows.
+  # Версию каждая нога считает сама: job'ы идут параллельно, и outputs
+  # упаковки здесь ещё не существует.
+  linux-build:
+    needs: linux-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [32, 64]
+    runs-on: ubuntu-latest
+    # Запас больше, чем у упаковки: при промахе кэша нога дособирает
+    # зависимости сама (Build.OpenCV.sh строит обе разрядности сразу).
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Номер сборки считается по коммитам после подъёма VERSION, поэтому
+          # нужна полная история. На неполной ci-version.sh падает с ошибкой,
+          # а не подставляет молча левое число.
+          fetch-depth: 0
+
+      # Версия = база из VERSION + номер сборки внутри версии (ci-version.sh).
+      - name: Версия сборки
+        id: version
+        run: bash scripts/ci-version.sh
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            opencv-4.5.2/3rdparty
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            RE-flex
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # Аргумент — разрядность: соберётся только она, зависимости уже лежат в
+      # workspace из кэша (если кэш промахнулся, они дособерутся на месте).
+      - name: Сборка Lin${{ matrix.arch }}
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e BUILD_VERSION="${{ steps.version.outputs.version }}" \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh ${{ matrix.arch }}"
+          # Контейнер работает от root, поэтому bin<arch> внутри workspace
+          # принадлежит root, а последующие шаги идут от пользователя раннера и
+          # падают на записи в этот каталог («bin32/symbols-lin32.txt: Permission
+          # denied»). Возвращаем владельца: права root нужны только на время
+          # компиляции внутри контейнера.
+          sudo chown -R "$(id -u):$(id -g)" "bin${{ matrix.arch }}"
+
+      - name: Проверка ABI-базовой линии
+        run: |
+          python3 tools/check_abi_baseline.py \
+            ./bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so
+
+      # Индекс символов: через месяц никто не скажет, к какому прогону и к
+      # какому .so относится .debug. Само имя .debug менять нельзя — оно
+      # записано в .gnu_debuglink, поэтому версия живёт в этом файле.
+      - name: Индекс символов
+        run: |
+          set -e
+          file="bin${{ matrix.arch }}/symbols-lin${{ matrix.arch }}.txt"
+          {
+            echo "version: ${{ steps.version.outputs.version }}"
+            echo "commit: ${{ github.sha }}"
+            echo "run: ${{ github.run_id }}"
+            echo "platform: Linux ${{ matrix.arch }}"
+            echo "config: Release"
+            echo "module: ${PROJECT_NAME}Lin${{ matrix.arch }}.so"
+            echo "symbols: ${PROJECT_NAME}Lin${{ matrix.arch }}.so.debug"
+            echo "created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$file"
+          cat "$file"
+
+      # Один артефакт на платформу и разрядность: библиотека вместе со своими
+      # символами и индексом. Путь сохраняется — упаковщик ждёт .so в bin32 и
+      # bin64; .debug и txt он игнорирует, они нужны только при разборе
+      # падения. Отдельный артефакт ради символов стоил бы лишнего шага
+      # выгрузки и лишней связи в графе.
+      # .debug появляется только если в контейнере был eu-strip (elfutils),
+      # поэтому он указан вторым путём: if-no-files-found ругается лишь тогда,
+      # когда не нашлось ни одного файла, а сборка без .debug допустима.
+      - name: Выгрузка Linux-библиотеки
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-bin-${{ matrix.arch }}
+          if-no-files-found: error
+          # 30 дней: артефакт нужен следующему job'у в этом же прогоне, а
+          # дальше — только для разбора падения.
+          retention-days: 30
+          # ${PROJECT_NAME} здесь не работает: в with.path подставляются только
+          # expression-выражения, shell-переменная останется литералом и шаг
+          # упадёт с «No files were found».
+          path: |
+            bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so
+            bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so.debug
+            bin${{ matrix.arch }}/symbols-lin${{ matrix.arch }}.txt
+
+  # Упаковка Linux-артефакта и C++ юнит-тесты. Имя job'а — linux: от него
+  # зависят linux-test и windows, а его outputs.version уходит в черновик
+  # релиза. oscript-linux сюда НЕ ходит: ему достаточно linux-build.
+  linux:
+    needs: [linux-deps, linux-build]
+    runs-on: ubuntu-latest
+    # Запас на случай промаха кэша: тогда Boost для юнит-тестов собирается
+    # здесь же (см. шаг ниже), а это самый долгий шаг всего контура.
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Полная история: номер сборки — число коммитов после подъёма VERSION.
+          fetch-depth: 0
+
+      # Версия = база из VERSION + номер сборки внутри версии (ci-version.sh).
+      - name: Версия сборки
+        id: version
+        run: bash scripts/ci-version.sh
+
+      # Кэш нужен и здесь: из него берётся Boost (заголовки и stage/lib), без
+      # которого не собрать RegExpTest. OpenCV и RE-flex этому job'у не нужны,
+      # но лежат в том же кэше — раскладывать его по частям смысла нет.
+      - name: Кэш зависимостей
+        id: deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            opencv-4.5.2/3rdparty
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            RE-flex
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
+
+      # Страховка от промаха кэша (eviction, смена ключа): linux-deps кладёт
+      # зависимости в кэш, но если архива нет — юнит-тесты упали бы на
+      # конфигурировании CMake с «Boost not found». Проверяем наличие самого
+      # важного — собранных библиотек Boost — и при их отсутствии дособираем
+      # зависимости тем же скриптом, что и linux-deps.
+      - name: Дособрать зависимости (промах кэша)
+        if: hashFiles('boost_1_92_0/stage/lib/**') == ''
+        run: |
+          set -e
+          docker run --rm -v "$PWD:/src" -w /src \
+            ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh deps"
+
+      # Обе ноги сборки выгружают .so по своим каталогам, поэтому распаковка
+      # сохраняет раскладку bin32/bin64, которую ждёт упаковка ниже.
+      - name: Забрать Linux-библиотеки (Lin32)
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-bin-32
+          path: bin32
+
+      - name: Забрать Linux-библиотеки (Lin64)
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-bin-64
+          path: bin64
+
+      # Заголовки, которые нужны при конфигурировании и сборке тестов:
+      # include/com.h (через types.h и stdafx.h) требует uuid/uuid.h, а
+      # X11/XTest/XRandR линкуются в основной таргет безусловно — без пакетов
+      # target_link_libraries падает на пустых переменных. В контейнере
+      # ubuntu:18.04 всё это ставит ci-linux-build.sh, на раннере — здесь.
+      - name: Системные пакеты для сборки тестов
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            uuid-dev libpng-dev zlib1g-dev \
+            libx11-dev libxtst-dev libxrandr-dev
+
+      # Юнит-тесты C++. WITH_BOOST=ON обязателен: RegExpTest собирается
+      # только при наличии boost (он приходит сюда из кэша зависимостей).
+      # Шаг блокирующий: провал теста валит билд. JUnit-файл ctest отдаёт сам,
+      # сводку строит ci-tests-report.py.
+      #
+      # Собираем ТОЛЬКО тестовые цели. `cmake --build` без --target тянет все
+      # цели проекта, включая VanessaExt и clip: у них LIBRARY_OUTPUT_PATH =
+      # ${CMAKE_SOURCE_DIR}/bin64, то есть хостовая сборка (gcc 15, ubuntu-latest,
+      # -DWITH_GHERKIN=OFF) перезаписывает распакованный из артефакта .so
+      # (раньше — собранный в контейнере ubuntu:18.04). В итоге в артефакт
+      # уходила компонента без GherkinParser — oscript и клиент 1С падали с
+      # «Type is not defined (...GherkinParser)» (прогон 51294291802).
+      - name: Юнит-тесты C++
+        run: |
+          set -e
+          cmake --version
+          cmake -S . -B build-tests \
+            -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON \
+            -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON || {
+              echo "::error::конфигурирование CMake упало"
+              cat build-tests/CMakeFiles/CMakeError.log 2>/dev/null || true
+              tail -n 50 build-tests/CMakeFiles/CMakeOutput.log 2>/dev/null || true
+              exit 1
+            }
+          cmake --build build-tests --parallel 2 \
+            --target ProcessUtilsTest RegExpTest
+          # --output-junit с относительным путём ctest пишет файл ВНУТРЬ
+          # --test-dir (build-tests/ctest-junit.xml), и в корне workspace его
+          # нет — нужен абсолютный путь.
+          ctest --test-dir build-tests --timeout 180 \
+            --output-junit "$GITHUB_WORKSPACE/ctest-junit.xml" --output-on-failure
+
+      - name: Сводка юнит-тестов
+        if: always()
+        run: |
+          python3 scripts/ci-tests-report.py --format junit --input ctest-junit.xml \
+            --summary ctest-summary.md --title 'C++ юнит-тесты (Linux)'
+          if [ -f ctest-summary.md ]; then
+            cat ctest-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Выгрузка отчёта юнит-тестов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ctest-linux
+          if-no-files-found: warn
+          path: |
+            ctest-junit.xml
+            ctest-summary.md
+
+      # Имена — как в manifest.xml: суффикс версии стоит ПЕРЕД расширением
+      # (VanessaExtLin32_1-3-9-25.so). Раньше файлы переименовывались в
+      # "VanessaExtLin32.so_1-3-9-25", платформа не находила их по пути из
+      # манифеста, подключение компоненты проваливалось молча — тестов 0.
+      # manifest.xml обязателен: без него компоненту из макета не подключить.
+      # .debug появляются только если в контейнере был eu-strip (elfutils),
+      # поэтому пакуем по факту наличия — как раньше в AppVeyor.
+      - name: Упаковка Linux-артефакта
+        run: |
+          set -euxo pipefail
+          exec > >(tee pack.log) 2>&1
+          version="${{ steps.version.outputs.version }}"
+          postfix="_${version//./-}"
+          rm -f AddIn.zip manifest.xml
+          rm -rf package && mkdir package
+
+          # Манифест пишем здесь же: manifest.ps1 заодно перезаписывает
+          # version.h в другом формате (с VER_FILENAME/VERSION_MAJOR), а на
+          # раннере PowerShell может быть недоступен. Формат — как у
+          # manifest.ps1: пути с суффиксом версии ПЕРЕД расширением.
+          cat > manifest.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <bundle xmlns="http://v8.1c.ru/8.2/addin/bundle">
+          	<component type="native" os="Windows" arch="i386" path="${PROJECT_NAME}Win32${postfix}.dll" />
+          	<component type="native" os="Windows" arch="x86_64" path="${PROJECT_NAME}Win64${postfix}.dll" />
+          	<component type="native" os="Linux" arch="i386" path="${PROJECT_NAME}Lin32${postfix}.so" />
+          	<component type="native" os="Linux" arch="x86_64" path="${PROJECT_NAME}Lin64${postfix}.so" />
+          </bundle>
+          EOF
+          cat manifest.xml
+
+          packed=0
+          for f in ./bin32/*Lin32.so ./bin64/*Lin64.so \
+                   ./bin32/*Lin32.so.debug ./bin64/*Lin64.so.debug; do
+            if [ -f "$f" ]; then
+              name=$(basename "$f")
+              versioned="${name%%.*}${postfix}.${name#*.}"
+              cp "$f" "package/$versioned"
+              echo "в архиве: $versioned"
+              packed=$((packed + 1))
+            else
+              echo "пропускаю (нет файла): $f"
+            fi
+          done
+          if [ "$packed" -lt 2 ]; then
+            echo "::error::в архиве меньше двух библиотек"
+            ls -la bin32 bin64 || true
+            exit 1
+          fi
+          cp manifest.xml package/
+
+          # zip/unzip на раннере отдают невнятный exit 9 и мешают понять, что
+          # именно упало, поэтому архив собираем стандартным модулем Python.
+          python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile('package/AddIn.zip', 'w', zipfile.ZIP_DEFLATED) as z:
+          	for name in sorted(os.listdir('package')):
+          		if name != 'AddIn.zip':
+          			z.write(os.path.join('package', name), name)
+          			print('в zip:', name)
+          PY
+          mv package/AddIn.zip AddIn.zip
+          python3 -c "import zipfile;print('\n'.join(zipfile.ZipFile('AddIn.zip').namelist()))"
+
+          # Постфикс версии в именах внутри архива — не косметика: платформа
+          # кэширует подключённую библиотеку по имени файла, и библиотека без
+          # версии в имени при переходе между сборками даёт коллизию (грузится
+          # ранее загруженная копия). Сверяем именно содержимое архива, а не
+          # список файлов в package/: имя записи в zip — это то, что увидит
+          # платформа.
+          python3 - "$postfix" <<'PY'
+          import sys, zipfile
+          postfix = sys.argv[1]
+          bad = [n for n in zipfile.ZipFile('AddIn.zip').namelist()
+                 if n != 'manifest.xml' and postfix not in n]
+          if bad:
+              sys.exit('в AddIn.zip записи без постфикса версии ' + postfix + ': ' + ', '.join(bad))
+          PY
+
+      # Проверка, что .so реально загружается и отдаёт объекты — без платформы
+      # 1С и без GUI. GUI-автотест (job linux-test) на подключении компоненты
+      # виснет, поэтому «библиотека не грузится» и «клиент завис» выглядят там
+      # одинаково (rc=124). Здесь тот же dlopen, что делает платформа, и при
+      # неудаче печатается точный текст dlerror() — то есть причина, а не
+      # молчание. Шаг обязательный: если библиотека не загружается, сборка
+      # не должна считаться успешной.
+      - name: Смоук-тест загрузки компоненты
+        run: |
+          # Весь вывод идёт в файл: логи шага отдаются только владельцу
+          # репозитория, а аннотация check-run — публично. Поэтому при падении
+          # содержимое печатается через ::error:: с экранированием переводов
+          # строк (иначе аннотация обрежется на первой же строке).
+          exec > >(tee check-addin-load.log) 2>&1
+          on_error() {
+            echo "::error::$(sed 's/%/%25/g; s/\r$//' check-addin-load.log | awk '{printf "%s%%0A", $0}')"
+            exit 1
+          }
+
+          cc -O1 -Wall -o check_addin_load tools/check_addin_load.c -ldl || on_error
+          # Библиотеки распакованы из того же архива, что уедет в артефакт:
+          # проверяем именно артефакт, а не bin64 из рабочего каталога.
+          rm -rf smoke && mkdir smoke || on_error
+          unzip -o -q AddIn.zip -d smoke || on_error
+          lib=$(find smoke -maxdepth 1 -name '*Lin64*.so' -print -quit)
+          if [ -z "$lib" ]; then
+            echo "в AddIn.zip нет Lin64-библиотеки"
+            on_error
+          fi
+          echo "проверяю $lib"
+          # timeout: если конструктор объекта компоненты повиснет (обращение к
+          # X-серверу и т.п.), шаг не должен съесть весь лимит job'а. Для
+          # смоук-теста, которому нужен только dlopen, 60 с заведомо хватает.
+          timeout -k 5 60 ./check_addin_load "$lib" || on_error
+
+      - name: Выгрузка Linux-артефакта
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-addin
+          path: AddIn.zip
+
+  # Прогон автотестов компоненты в настоящем клиенте 1С под Linux.
+  # Отдельный job, потому что нужен другой образ (webkitgtk 4.0 есть только
+  # до 22.04) и своя тяжёлая инфраструктура: Xvfb с WM, платформа 1С, база.
+  # Ждёт упаковку, а не linux-build: проверяется именно AddIn.zip из артефакта.
+  linux-test:
+    needs: linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Забрать Linux-артефакт
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-addin
+          path: linux-addin
+
+      - name: Resolve platform branch
+        id: platform
+        run: |
+          set -e
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          sha=$(git ls-remote https://github.com/lintest/tools1c.git refs/heads/platform-linux | cut -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::не удалось получить SHA ветки platform-linux"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Архив платформы — это несколько гигабайт томов; качаем один раз на
+      # версию ветки, дальше берём из кэша.
+      - name: Кэш платформы
+        id: platform-cache
+        uses: actions/cache@v5
+        with:
+          path: ~/1c/dist
+          key: p1c-linux-${{ steps.platform.outputs.sha }}
+
+      # Шаг блокирующий, но вердикт — по машинному отчёту (tests-report.jsonl:
+      # 29 тестов, ни одного провала), а не по success.txt и не по коду возврата
+      # клиента: аварийный выход после прогона не делает результат ложным.
+      # Раньше стоял continue-on-error, и «зелёная» сборка ничего не говорила
+      # о тестах. История зависания (признак Linux по /proc/self/status молча
+      # возвращал Ложь, прогон уходил в асинхронную Windows-ветку) закрыта:
+      # теперь признак берётся из ТипПлатформы, а .so подключается синхронно по
+      # прямому пути. Диагностика при падении — в аннотации, сводке прогона и
+      # артефакте linux-autotest.
+      - name: Автотесты в клиенте 1С
+        id: autotest
+        env:
+          KEY_1CV8T: ${{ secrets.KEY_1CV8T }}
+          ADDIN_ZIP: ${{ github.workspace }}/linux-addin/AddIn.zip
+        run: bash scripts/ci-linux-test.sh
+
+      # По-тестовый отчёт: JUnit XML (его понимают любые CI-просмотрщики) и
+      # таблица «тест / исход / длительность» в сводку прогона. Источник —
+      # tests-report.jsonl, который пишет сама обработка. if: always(),
+      # потому что отчёт нужен и при падении.
+      - name: Отчёт по тестам
+        if: always()
+        run: |
+          python3 scripts/ci-tests-report.py --format jsonl \
+            --input tests-report.jsonl --junit junit-1c-linux.xml \
+            --summary tests-summary.md --title 'Автотесты 1С (Linux)'
+          if [ -f tests-summary.md ]; then
+            cat tests-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Исход тестов больше не «предупреждение»: провал валит прогон.
+      # Сводка пишется всегда, чтобы причина была видна и в красном билде.
+      - name: Итог автотеста
+        if: always()
+        run: |
+          set -e
+          summary="$GITHUB_STEP_SUMMARY"
+          echo '### Автотест в клиенте 1С (Linux)' >> "$summary"
+          echo '' >> "$summary"
+          # Маркеры пишутся в /tmp/ci-trace.log (абсолютный путь: у клиента свой
+          # рабочий каталог, и путь рядом с обработкой не всегда известен).
+          # ci-trace.log — копия в рабочем каталоге, её делает
+          # scripts/ci-linux-test.sh: upload-artifact собирает только файлы из
+          # workspace, поэтому /tmp в артефакт не попадает.
+          for markers in ci-trace.log /tmp/ci-trace.log trace.log; do
+            if [ -s "$markers" ]; then
+              {
+                echo "Последние маркеры $markers:"
+                echo '```'
+                tail -n 15 "$markers"
+                echo '```'
+              } >> "$summary"
+            fi
+          done
+          if [ "${{ steps.autotest.outcome }}" != "success" ]; then
+            echo "::error::Автотест в клиенте 1С под Linux не прошёл (исход: ${{ steps.autotest.outcome }}). Диагностика — в аннотации шага и артефакте linux-autotest."
+            exit 1
+          fi
+          echo 'тесты пройдены' >> "$summary"
+
+      - name: Выгрузка артефактов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-autotest
+          if-no-files-found: warn
+          path: |
+            tests-report.jsonl
+            junit-1c-linux.xml
+            tests-summary.md
+            autotest.log
+            autotest.err.log
+            autotest.out
+            prepare.out
+            trace.log
+            ci-trace.log
+            install.log
+            client-stacks.txt
+            stack-brief.txt
+            screen.png
+            hang.png
+            addin_path.txt
+            addin-ldd.txt
+            ci-failure-report.txt
+            platform-logs
+            example.log
+            designer-*.log
+            success.txt
+
+  # Зависимости Windows собираются ОДИН раз и кладутся в кэш: дальше три
+  # параллельных job'а (Win32, Win64, юнит-тесты) только восстанавливают его.
+  # Если бы каждый собирал их сам, промах кэша означал бы три одновременные
+  # сборки OpenCV и Boost — дольше и вдвое больше диска.
+  windows-deps:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          # Полная история: номер сборки — число коммитов после подъёма VERSION.
+          fetch-depth: 0
+
+      # Версия считается так же, как в job'е linux (ci-version.sh): job'ы идут
+      # параллельно, и needs.linux.outputs здесь ещё не существует. Скрипт
+      # детерминирован, поэтому одинаковый результат получается независимо.
+      - name: Версия сборки
+        id: version
+        shell: bash
+        run: bash scripts/ci-version.sh
+
+      # Собранные зависимости кэшируются целиком: Boost (заголовки + stage/lib
+      # под обе разрядности), установленные деревья OpenCV, исходники
+      # libgit2/libssh2 и RE-flex вместе с собранным reflex.exe. Ключ меняется
+      # только вместе с версиями зависимостей или с Build.OpenCV.bat, поэтому
+      # при обычной правке кода все шаги сборки зависимостей пропускаются.
+      - name: Кэш зависимостей
+        id: deps-cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
+
+      # RE-flex в индексе не хранится (.gitignore) — после checkout это пустая
+      # папка. CMakeLists.txt ждёт RE-flex/bin/win64/reflex.exe. Берём
+      # форк lintest/RE-flex (он поднят до upstream 6.5.0): готовые reflex.exe
+      # для win32/win64 лежат в git самого репозитория — «included for
+      # convenience», — поэтому на Windows достаточно клонировать нужную ветку,
+      # MSVC-сборка ради одного генератора только удлинит шаг. MinGW-ом собирать
+      # нельзя: build.sh падает на posix_memalign (в mingw-w64 он объявлен
+      # только при _POSIX_C_SOURCE). Исходники lib/ и unicode/ из этого же
+      # клона всё равно компилируются в составе нашей цели. Версию поднимать
+      # вместе с REFLEX_EXPECTED в scripts/ci-linux-build.sh и ключами кэша
+      # reflex650.
+      - name: RE-flex
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -e
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          rm -rf RE-flex
+          git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
+          test -f RE-flex/bin/win64/reflex.exe
+          # Версия проверяется явно: другой RE-flex меняет токенизацию Gherkin.
+          ./RE-flex/bin/win64/reflex.exe -V | head -n1 | grep -q "reflex 6.5"
+
+      - name: OpenCV 4.5.2
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          git clone -q --branch=4.5.2 --depth=1 https://github.com/opencv/opencv.git opencv-4.5.2
+          if errorlevel 1 exit /b 1
+          call Build.OpenCV.bat
+          if errorlevel 1 exit /b 1
+
+      # В прежнем AppVeyor b2 запускался без address-model, то есть собирал только
+      # 32-битные библиотеки — для x64-линковки этого мало. Здесь оба прогона.
+      # Boost 1.92, а не 1.84: старый bootstrap.bat знает toolset'ы только до
+      # vc143 и на раннере с Visual Studio 18 падает с "Unknown toolset: vcunk".
+      # В 1.92 добавлено определение VS180COMNTOOLS (vc145).
+      - name: Boost 1.92
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          curl -sSfL -o boost_1_92_0.tar.gz https://archives.boost.io/release/1.92.0/source/boost_1_92_0.tar.gz
+          if errorlevel 1 exit /b 1
+          tar xzf boost_1_92_0.tar.gz
+          cd boost_1_92_0
+          call bootstrap.bat
+          if errorlevel 1 exit /b 1
+          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=32
+          if errorlevel 1 exit /b 1
+          .\b2.exe toolset=msvc link=static threading=multi runtime-link=static release stage --with-regex --with-filesystem address-model=64
+          if errorlevel 1 exit /b 1
+
+      - name: libgit2 и libssh2
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: |
+          git clone -q --branch=main https://github.com/libgit2/libgit2.git libgit2-1.1.0
+          if errorlevel 1 exit /b 1
+          cd libgit2-1.1.0
+          git checkout -q -b version v1.1.0
+          cd ..
+          git clone -q --branch=master https://github.com/libssh2/libssh2.git libssh2-1.9.0
+          if errorlevel 1 exit /b 1
+          cd libssh2-1.9.0
+          git checkout -q -b version libssh2-1.9.0
+          cd ..
+
+  # Юнит-тесты Windows — отдельный job: они не должны задерживать упаковку и
+  # GUI-автотест, а провал всё равно валит прогон.
+  # Явно перечислены все тестовые цели, включая IsolatedDesktopTest
+  # (объявлена только под WIN32): без --target сборка тянет и саму компоненту,
+  # перезаписывая bin32/bin64. -C Release обязателен: генератор MSVC
+  # многоконфигурационный.
+  windows-tests:
+    needs: windows-deps
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: version.h
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
+
+      - name: Юнит-тесты C++
+        shell: cmd
+        run: |
+          cmake -S . -B build-tests -DWITH_GHERKIN=OFF -DWITH_OPENCV=OFF -DWITH_BOOST=ON -DWITH_LIBGIT2=OFF -DVANESSAEXT_BUILD_TESTS=ON
+          if errorlevel 1 exit /b 1
+          cmake --build build-tests --config Release --target ProcessUtilsTest RegExpTest IsolatedDesktopTest
+          if errorlevel 1 exit /b 1
+          rem --output-junit с относительным путём ctest пишет файл ВНУТРЬ --test-dir,
+          rem поэтому путь абсолютный — иначе файла нет в корне workspace.
+          ctest --test-dir build-tests -C Release --timeout 180 --output-junit "%GITHUB_WORKSPACE%\ctest-junit.xml" --output-on-failure
+          if errorlevel 1 exit /b 1
+
+      - name: Сводка юнит-тестов
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format junit --input ctest-junit.xml `
+            --summary ctest-summary.md --title 'C++ юнит-тесты (Windows)'
+          if (Test-Path ctest-summary.md) {
+            Get-Content ctest-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Выгрузка отчёта юнит-тестов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ctest-windows
+          if-no-files-found: warn
+          path: |
+            ctest-junit.xml
+            ctest-summary.md
+
+  # Компиляция Windows-компоненты идёт параллельно с Linux, с юнит-тестами и
+  # параллельно сама с собой по разрядностям (matrix — два независимых раннера).
+  # windows-tests намеренно НЕ в needs: иначе 1.1 мин тестов сериализуются с
+  # 4.7 мин сборки. Упаковка (job windows) ждёт и сборку, и тесты, поэтому
+  # падение тестов всё равно не выпускает AddIn.zip.
+  # Порядок блоков в YAML граф не задаёт: при равных needs GitHub рисует
+  # windows-build выше windows-tests — очерёдность задаётся только needs.
+  windows-build:
+    needs: windows-deps
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: 32
+            cmake_arch: Win32
+          - arch: 64
+            cmake_arch: x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # manifest.ps1 пишет version.h — его читает компилятор.
+      - name: version.h
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      - name: Кэш зависимостей
+        uses: actions/cache@v5
+        with:
+          path: |
+            opencv-x32
+            opencv-x64
+            boost_1_92_0/boost
+            boost_1_92_0/stage/lib
+            libgit2-1.1.0
+            libssh2-1.9.0
+            RE-flex
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
+
+      - name: Сборка Win${{ matrix.arch }}
+        shell: cmd
+        run: |
+          mkdir build${{ matrix.arch }}
+          cd build${{ matrix.arch }}
+          cmake .. -A ${{ matrix.cmake_arch }} -DMySuffix2=${{ matrix.arch }}
+          if errorlevel 1 exit /b 1
+          cmake --build . --config Release
+          if errorlevel 1 exit /b 1
+
+      # Индекс рядом с символами: через месяц никто не скажет, к какому прогону
+      # и к какому dll относится PDB. Само имя PDB менять нельзя — оно записано
+      # в CodeView-записи dll, поэтому версия живёт в этом файле.
+      - name: Индекс символов
+        shell: pwsh
+        run: |
+          $file = "bin${{ matrix.arch }}\Release\symbols-win${{ matrix.arch }}.txt"
+          @(
+            "version: ${{ needs.windows-deps.outputs.version }}"
+            "commit: ${{ github.sha }}"
+            "run: ${{ github.run_id }}"
+            "platform: Windows ${{ matrix.arch }}"
+            "config: Release"
+            "module: ${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll"
+            "symbols: ${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.pdb"
+            "created: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+          ) | Set-Content -Path $file -Encoding utf8
+          Get-Content $file
+
+      # Один артефакт на платформу и разрядность: dll вместе с PDB и индексом.
+      # Путь сохраняется — упаковщик ждёт dll в bin32\Release и bin64\Release;
+      # PDB и txt он игнорирует, они нужны только при разборе дампа. Имя PDB
+      # внутри архива — без суффикса версии: отладчик ищет файл по имени из
+      # CodeView-записи dll, а переименованный не найдёт. Сопоставить PDB с
+      # прогоном можно по symbols-win<arch>.txt.
+      - name: Выгрузка Windows-библиотеки
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-bin-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
+            bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.pdb
+            bin${{ matrix.arch }}/Release/symbols-win${{ matrix.arch }}.txt
+
+  # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки и юнит-тесты:
+  # AddIn.zip собирается из Windows-dll и Linux-.so, а .epf — уже из этого
+  # AddIn.zip. Юнит-тесты в needs — единственная точка, где они тормозят
+  # контур: падение тестов не должно выпускать артефакт.
+  windows:
+    needs: [linux, windows-deps, windows-build, windows-tests]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Забрать Linux-артефакт
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-addin
+          path: linux-addin
+
+      - name: Забрать Windows-библиотеки (Win32)
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-bin-32
+          path: win-bin-32
+
+      - name: Забрать Windows-библиотеки (Win64)
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-bin-64
+          path: win-bin-64
+
+      # upload-artifact раскладывает архив от общего предка путей: dll, pdb и
+      # индекс лежат в одной папке, поэтому в архиве они в корне. Всё равно
+      # раскладываем по местам сами — ci-pack-windows.ps1 ждёт dll
+      # в bin32\Release и bin64\Release, а оттуда же берёт pdb для Debug.zip.
+      # Копируем папку целиком, а не только dll: иначе pdb молча не доедет до
+      # релиза, и присланный пользователем дамп будет не с чем сопоставить.
+      - name: Раскладка Windows-библиотек
+        shell: pwsh
+        run: |
+          foreach ($arch in 32, 64) {
+            $src = Get-ChildItem "win-bin-$arch" -Recurse -Filter "*Win$arch.dll" |
+              Select-Object -First 1
+            if (-not $src) { throw "в артефакте windows-bin-$arch нет Win$arch.dll" }
+            $dst = "bin$arch\Release"
+            New-Item -ItemType Directory -Force -Path $dst | Out-Null
+            foreach ($file in Get-ChildItem $src.Directory.FullName -File) {
+              Copy-Item $file.FullName (Join-Path $dst $file.Name) -Force
+              Write-Host "$($file.FullName) -> $dst\$($file.Name)"
+            }
+          }
+
+      # manifest.xml собирается здесь же: его читает ci-pack-windows.ps1, а
+      # version.h нужен только компилятору, то есть в job'ах сборки.
+      - name: manifest.xml
+        shell: cmd
+        run: powershell -File manifest.ps1 -project %PROJECT_NAME% -version ${{ needs.windows-deps.outputs.version }}
+
+      # Платформа 1С — это гигабайты томов, а меняется редко: кэшируем по SHA
+      # ветки platform, как на Linux.
+      - name: SHA ветки platform
+        id: platform
+        shell: bash
+        run: |
+          set -e
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          sha=$(git ls-remote https://github.com/lintest/tools1c.git refs/heads/platform-8.3.27 | cut -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::не удалось получить SHA ветки platform-8.3.27"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Кэш платформы 1С
+        id: platform-cache
+        uses: actions/cache@v5
+        with:
+          path: bin
+          key: p1c-win-8.3.27-${{ steps.platform.outputs.sha }}
+
+      # Токен checkout-а привязан к текущему репозиторию: с ним обращения к
+      # чужим публичным репозиториям отваливаются, поэтому extraheader снимаем.
+      # Раскладка как в VAEditor: клон ветки, распаковка томов win1c.7z.001..,
+      # поиск каталога с 1cv8t.exe (учебная поставка) или 1cv8.exe (полная),
+      # копирование в bin и алиасы имён, которых ждут последующие шаги.
+      # Архив бывает как без пароля, так и под ним — пробуем оба варианта.
+      - name: Платформа 1С
+        if: steps.platform-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        env:
+          KEY_1CV8T: ${{ secrets.KEY_1CV8T }}
+        run: |
+          git config --local --unset-all "http.https://github.com/.extraheader"
+          if exist p1c-src rmdir /s /q p1c-src
+          if exist p1c rmdir /s /q p1c
+          if exist bin rmdir /s /q bin
+          git clone -q --branch=platform-8.3.27 https://github.com/lintest/tools1c.git p1c-src
+          if errorlevel 1 exit /b 1
+          mkdir p1c
+          "%ProgramFiles%\7-Zip\7z.exe" x p1c-src\win1c.7z.001 -op1c
+          if not errorlevel 1 goto extracted
+          echo архив под паролем, пробую KEY_1CV8T
+          "%ProgramFiles%\7-Zip\7z.exe" x p1c-src\win1c.7z.001 -p%KEY_1CV8T% -op1c
+          if errorlevel 1 exit /b 1
+          :extracted
+          set "EXEDIR="
+          for /f "delims=" %%F in ('dir /s /b p1c\1cv8t.exe 2^>nul') do set "EXEDIR=%%~dpF"
+          if not defined EXEDIR for /f "delims=" %%F in ('dir /s /b p1c\1cv8.exe 2^>nul') do set "EXEDIR=%%~dpF"
+          if not defined EXEDIR echo ERROR: платформа не найдена в архиве
+          if not defined EXEDIR exit /b 1
+          mkdir bin
+          xcopy "%EXEDIR%\*" bin\ /E /I /Y /Q > nul
+          if exist bin\1cv8.exe if not exist bin\1cv8t.exe copy /y bin\1cv8.exe bin\1cv8t.exe > nul
+          if exist bin\1cv8c.exe if not exist bin\1cv8ct.exe copy /y bin\1cv8c.exe bin\1cv8ct.exe > nul
+          rmdir /s /q p1c-src p1c
+
+      # Проверка обязательна и при попадании в кэш: битый кэш не должен
+      # доехать до шагов конфигурации.
+      - name: Проверка платформы 1С
+        shell: cmd
+        run: dir /b bin\1cv8*.exe
+
+      - name: Упаковка AddIn.zip и Debug.zip
+        shell: pwsh
+        run: ./scripts/ci-pack-windows.ps1 -project $env:PROJECT_NAME -version "${{ needs.windows-deps.outputs.version }}"
+
+      - name: Конфигурация и внешняя обработка
+        shell: cmd
+        run: |
+          mkdir database
+          bin\1cv8t.exe CREATEINFOBASE File=%CD%/database
+          if errorlevel 1 exit /b 1
+          bin\1cv8t.exe DESIGNER /F %CD%/database /LoadConfigFromFiles %CD%/Config /UpdateDBCfg
+          if errorlevel 1 exit /b 1
+          bin\1cv8t.exe DESIGNER /F %CD%/database /LoadExternalDataProcessorOrReportFromFiles Example.xml %PROJECT_NAME%.epf /Out example.log
+          if errorlevel 1 exit /b 1
+          dir /b %PROJECT_NAME%.epf
+
+      # Документация едет в релиз отдельным архивом: на странице релиза нужны
+      # описания компонент, а не весь репозиторий. BuildLibrary.md исключён —
+      # это описание CI-контура, оно интересно только тем, кто правит пайплайн.
+      - name: Документация
+        shell: pwsh
+        run: |
+          $docs = @(Get-ChildItem 'Docs' -Filter '*.md' -File |
+            Where-Object { $_.Name -ne 'BuildLibrary.md' })
+          if ($docs.Count -eq 0) { throw 'в Docs нет *.md' }
+          if (Test-Path 'Docs.zip') { Remove-Item 'Docs.zip' -Force }
+          Compress-Archive -Path $docs.FullName -DestinationPath 'Docs.zip' -Force
+          Write-Host "в Docs.zip: $(($docs.Name | Sort-Object) -join ', ')"
+
+      # Пользователя ИБ не заводим и прослойку в конфигурации не используем:
+      # сценарий повторяет прежний прогон в AppVeyor — /Execute обработки с
+      # параметром install/autotest, который разбирает собственная форма
+      # Initialize. Сеанс анонимный, прав достаточно.
+      #
+      # «Предупреждение безопасности» (защита от опасных действий) снимается
+      # только параметром conf.cfg: командного ключа в платформе нет. Правим
+      # файл платформы перед запуском клиента и возвращаем в конце прогона.
+      - name: Защита от опасных действий
+        shell: pwsh
+        run: |
+          $cfg = Get-ChildItem -Path 'bin' -Recurse -Filter 'conf.cfg' `
+              -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq 'conf' } | Select-Object -First 1
+          if (-not $cfg) {
+            Write-Host '::warning::conf.cfg не найден, диалог защиты может остановить клиент'
+            exit 0
+          }
+          Write-Host "conf.cfg: $($cfg.FullName)"
+          Copy-Item $cfg.FullName 'conf.cfg.orig' -Force
+          # Файл платформы может не заканчиваться переводом строки. Тогда
+          # Add-Content приклеивает параметр к последней строке — получается
+          # «ConfLocation=DisableUnsafeActionProtection=.*», платформа параметра
+          # не видит, диалог защиты остаётся и клиент висит. Поэтому строку
+          # дописываем сами, гарантируя перевод строки перед ней.
+          $text = Get-Content $cfg.FullName -Raw
+          if ($text -match '(?m)^\s*DisableUnsafeActionProtection=') {
+            Write-Host 'conf.cfg уже содержит DisableUnsafeActionProtection'
+          }
+          else {
+            if ($text.Length -gt 0 -and -not $text.EndsWith("`n")) { $text += "`r`n" }
+            $text += "DisableUnsafeActionProtection=.*`r`n"
+            $utf8 = New-Object System.Text.UTF8Encoding $false
+            [System.IO.File]::WriteAllText($cfg.FullName, $text, $utf8)
+            Write-Host 'в conf.cfg добавлен DisableUnsafeActionProtection=.*'
+          }
+          $cfg.FullName | Set-Content 'conf_cfg_path.txt'
+          Write-Host '--- conf.cfg ---'
+          Get-Content $cfg.FullName
+
+      # Шаг блокирующий: провал тестов валит прогон (раньше в AppVeyor было
+      # if (!(Test-Path success.txt)) { throw }). На хостинговом windows-раннере
+      # нет гарантированной интерактивной сессии — это осознанный риск.
+      # Диагностика при падении уходит в аннотацию шага, сводку прогона и артефакты.
+      - name: Автотест 1С
+        id: autotest
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          $exe = Join-Path $PWD 'bin\1cv8ct.exe'
+          $base = Join-Path $PWD 'database'
+          $epf = Join-Path $PWD 'VanessaExt.epf'
+
+          # Сценарий повторяет AppVeyor: /Execute обработки, а параметр
+          # /C — ровно «install» или «autotest». Собственная форма Initialize
+          # сравнивает ПараметрЗапуска со строками целиком, поэтому любые
+          # добавки («install|<путь>») ломают разбор и открывают MainForm.
+          Remove-Item 'success.txt','autotest.out','autotest.log','prepare.out',`
+            'autotest-install.out' -Force -ErrorAction SilentlyContinue
+          Remove-Item 'dumps' -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Метка старта и включённые дампы WER. Без них аварийный выход клиента
+          # (0xC0000005 в нативном коде) оставляет в логе только код возврата, и
+          # виновника приходится угадывать. Стоит это ноль, пока падения нет.
+          $started = Get-Date
+          & ./scripts/ci-crash-report.ps1 -Action enable -DumpFolder (Join-Path $PWD 'dumps')
+
+          # Фаза install: предустановка компоненты в ExtCompT. Не критична —
+          # форма тестов подключает компоненту и сама.
+          $install = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
+              '/Execute', $epf, '/C', 'install')
+          if (-not $install.WaitForExit(180000)) {
+            Write-Host '::warning::фаза install не завершилась за 3 минуты, продолжаю без предустановки'
+            Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host ("   {0} pid={1} окно='{2}'" -f $_.ProcessName, $_.Id, $_.MainWindowTitle)
+            }
+            Get-Content 'autotest-install.out' -Tail 40 -ErrorAction SilentlyContinue
+            $install.Kill()
+          }
+          else {
+            Write-Host "install: код возврата $($install.ExitCode)"
+            Get-Content 'autotest-install.out' -ErrorAction SilentlyContinue
+          }
+
+          # Тот же запуск без редиректов: у 1cv8ct.exe нет stdout, а открытый
+          # pipe не даёт Start-Process увидеть завершение процесса.
+          $client = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
+              '/Execute', $epf, '/C', 'autotest')
+
+          # Ожидание с диагностикой: молчаливый WaitForExit(600000) не даёт
+          # понять, что происходит, пока клиент висит. Раз в 30 с печатаем
+          # состояние процесса, заголовки его окон и хвосты всех логов —
+          # по ним видно, встал ли клиент на диалоге или просто медленно идёт.
+          $deadline = (Get-Date).AddMinutes(10)
+          $waited = 0
+
+          # Если клиент встал на диалоге, из логов это не видно: окно есть,
+          # но какой в нём текст — неизвестно. Поэтому при каждом опросе
+          # перечисляем окна всех процессов сеанса и один раз сохраняем снимок
+          # экрана в артефакт. Здесь-строку с C#-кодом внутри блочного скаляра
+          # YAML держать нельзя (строки heredoc идут с нулевым отступом и рвут
+          # скаляр), поэтому обходимся MainWindowTitle.
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          function Save-Screen([string] $path) {
+            try {
+              $rect = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bmp = New-Object System.Drawing.Bitmap $rect.Width, $rect.Height
+              $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
+              $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+              $graphics.Dispose()
+              $bmp.Dispose()
+              Write-Host "   снимок экрана: $path"
+            }
+            catch {
+              Write-Host "   снимок экрана не удался: $($_.Exception.Message)"
+            }
+          }
+
+          while (-not $client.HasExited) {
+            if (Test-Path 'success.txt') { break }
+            Start-Sleep -Seconds 10
+            $waited += 10
+            if ($waited % 30 -ne 0) { continue }
+
+            Write-Host "== ожидание $waited с"
+            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {
+              Write-Host ("   окно: pid={0} {1} '{2}'" -f $_.Id, $_.ProcessName, $_.MainWindowTitle)
+            }
+            if ($waited -eq 30) { Save-Screen 'screen.png' }
+            $proc = Get-Process -Id $client.Id -ErrorAction SilentlyContinue
+            if ($proc) {
+              Write-Host ("   клиент: cpu={0:N1}с память={1:N0}МБ потоков={2} окно='{3}'" -f `
+                $proc.CPU, ($proc.WorkingSet64 / 1MB), $proc.Threads.Count, $proc.MainWindowTitle)
+            }
+            Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
+              Write-Host ("   {0} pid={1} cpu={2:N1} окно='{3}'" -f `
+                $_.ProcessName, $_.Id, $_.CPU, $_.MainWindowTitle)
+            }
+            foreach ($f in 'autotest.log', 'autotest.err.log', 'autotest.out', 'tests-report.jsonl') {
+              Write-Host "   --- $f ---"
+              Get-Content $f -Tail 12 -ErrorAction SilentlyContinue
+            }
+            Write-Host '   --- trace.log (маркеры формы тестов) ---'
+            Get-Content 'trace.log' -Tail 20 -ErrorAction SilentlyContinue
+            # Лог самой платформы: на Linux именно он дал причину зависания
+            # (Unknown form name). На Windows он лежит в LOCALAPPDATA и в консоль
+            # не попадает — печатаем хвосты двух свежих файлов.
+            $platformLogs = Get-ChildItem `
+                "$env:LOCALAPPDATA\1C\1cv8t\logs", "$env:LOCALAPPDATA\1C\1cv8\logs" `
+                -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 2
+            foreach ($platformLog in $platformLogs) {
+              Write-Host "   --- $($platformLog.FullName) ---"
+              Get-Content $platformLog.FullName -Tail 20 -ErrorAction SilentlyContinue
+            }
+            if ((Get-Date) -gt $deadline) {
+              $client.Kill()
+              throw 'клиент 1С не завершился за 10 минут'
+            }
+          }
+          $client.WaitForExit()
+          Write-Host "код возврата клиента: $($client.ExitCode)"
+          # Дампы и faulting module нужны именно здесь: если процесс умер в
+          # нативном коде, никакой Попытки в 1С уже не было, и другого источника
+          # ответа «что чинить» нет.
+          if ($client.ExitCode -ne 0) {
+            & ./scripts/ci-crash-report.ps1 -Action report `
+              -DumpFolder (Join-Path $PWD 'dumps') -Since $started
+          }
+          # Аварийный выход клиента и отсутствие success.txt — диагностика, а не
+          # вердикт: процесс умирает при разрушении уже ПОСЛЕ прогона (в прогоне
+          # 120 — 0xC0000005 при 33 пройденных тестах). Судьбу шага решает
+          # машинный отчёт ниже.
+          if ($client.ExitCode -ne 0 -or -not (Test-Path 'success.txt')) {
+            Write-Host '--- аварийное завершение клиента ---'
+            Write-Host "код возврата клиента: $($client.ExitCode)"
+            Write-Host "success.txt: $(Test-Path 'success.txt')"
+            Write-Host '--- отчёт по тестам ---'
+            Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
+            Write-Host '--- вывод клиента ---'
+            Get-Content 'autotest.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
+            Write-Host '--- ошибки клиента ---'
+            Get-Content 'autotest.err.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
+            Write-Host '--- trace.log (маркеры формы) ---'
+            Get-Content 'trace.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Write-Host '--- журнал Application: faulting module ---'
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001;
+              StartTime = $started } -ErrorAction SilentlyContinue |
+              Select-Object -First 3 | ForEach-Object { $_.Message }
+            # warning, а не error: падение при выходе само по себе не делает
+            # результат тестов ложным. Но молчать о нём нельзя — дефект открыт.
+            $msg = "клиент 1С завершился с кодом $($client.ExitCode), success.txt: " +
+              "$(Test-Path 'success.txt') — см. trace.log и артефакт windows-crash"
+            Write-Host "::warning::$($msg -replace '%', '%25')"
+          }
+
+          # Вердикт по машинному отчёту: 33 теста, ни одного провала.
+          # Число — размер набора в Autotests.ЗаполнитьНаборТестов на Windows
+          # (на Linux набор меньше: нет оконных тестов). Недобор так же важен,
+          # как провал: он означает, что прогон не доехал до конца набора.
+          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
+            --title 'Автотесты 1С (Windows)' --expect 33
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Автотесты не прошли: причина — в аннотации шага и в сводке прогона'
+          }
+          Write-Host 'автотест пройден'
+
+      - name: Вернуть conf.cfg
+        if: always()
+        shell: pwsh
+        run: |
+          # LocalDumps снимаем: раннер одноразовый, но настройка переживает шаг
+          # и иначе попадёт в следующие прогоны на этой же машине.
+          & ./scripts/ci-crash-report.ps1 -Action disable
+          # conf.cfg платформы возвращаем в исходное состояние.
+          if ((Test-Path 'conf.cfg.orig') -and (Test-Path 'conf_cfg_path.txt')) {
+            Copy-Item 'conf.cfg.orig' (Get-Content 'conf_cfg_path.txt' -Raw).Trim() -Force
+          }
+          Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
+
+      # По-тестовый отчёт: JUnit XML и таблица в сводку прогона.
+      # if: always() — отчёт нужен и при падении.
+      - name: Отчёт по тестам
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
+            --junit junit-1c-windows.xml --summary tests-summary.md --title 'Автотесты 1С (Windows)'
+          if (Test-Path tests-summary.md) {
+            Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+
+      # Артефакты раздельные (как было в AppVeyor: AddIn.zip, Debug.zip,
+      # Docs.zip): их скачивали по отдельности, и один общий zip с ними внутри
+      # ломал привычный путь. Имена оставлены с расширениями — так они и
+      # выглядят в списке артефактов прогона. Внешняя обработка .epf — только
+      # для автотестов и в артефакты/релиз не выгружается.
+      - name: Выгрузка AddIn.zip
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: AddIn.zip
+          if-no-files-found: warn
+          path: AddIn.zip
+
+      # .debug приходят из Linux-артефакта и есть не всегда (нужен eu-strip),
+      # поэтому для Debug.zip отсутствие файлов — предупреждение, а не ошибка.
+      # Windows-символы здесь не лежат: они в артефактах windows-bin-32 и
+      # windows-bin-64 (см. Docs/BuildLibrary.md).
+      - name: Выгрузка Debug.zip
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: Debug.zip
+          if-no-files-found: warn
+          path: Debug.zip
+
+      - name: Выгрузка документации
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: Docs.zip
+          if-no-files-found: warn
+          path: Docs.zip
+
+      # Дампы и отчёт WER — только когда они есть: при зелёном прогоне шаг
+      # ничего не выгружает. Хранятся меньше остальных артефактов: дамп нужен
+      # только для разбора конкретного падения, а символы к нему живут в
+      # windows-bin<arch> (30 дней).
+      - name: Выгрузка дампов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-crash
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            dumps/**
+            trace.log
+
+      # Логи — отдельным артефактом: они нужны только при разборе падений и не
+      # должны смешиваться с тем, что публикуется в релиз.
+      - name: Выгрузка логов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-logs
+          if-no-files-found: warn
+          path: |
+            tests-report.jsonl
+            junit-1c-windows.xml
+            tests-summary.md
+            autotest.log
+            autotest.err.log
+            autotest.out
+            autotest-install.log
+            autotest-install.out
+            example.log
+            trace.log
+            screen*.png
+            ${{ runner.temp }}\ci-trace.log
+
+      # outcome проверяется явно: шаг автотеста неблокирующий, поэтому success()
+      # сам по себе не гарантирует, что тесты прошли.
+      - name: Draft release
+        if: github.ref == 'refs/heads/master' && success() && steps.autotest.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ needs.linux.outputs.version }}
+          tag_name: ${{ needs.linux.outputs.version }}
+          draft: true
+          prerelease: true
+          files: |
+            AddIn.zip
+            Debug.zip
+            Docs.zip
+            tests-summary.md
+
+  # Контур OneScript: та же компонента, но без платформы 1С и без GUI.
+  # Нужен только нативный мост ScriptEngine.NativeApi, поэтому прогон идёт
+  # на обычном раннере. Подробности — tests/oscript/runner.os.
+  #
+  # needs — linux-build, а не linux: этому job'у нужен только .so, а не
+  # упакованный AddIn.zip. Так он стартует на ~4 минуты раньше (не ждёт
+  # юнит-тесты, упаковку и смоук-тест) и ничего не теряет.
+  oscript-linux:
+    needs: linux-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Артефакт linux-bin-64 хранит раскладку bin64/…so — забираем как есть.
+      - name: Забрать Linux-библиотеку (Lin64)
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-bin-64
+          path: libs
+
+      # OneScript 2.2.0 — self-contained сборка под .NET 8: ни Mono, ни
+      # отдельного dotnet не нужны. Ссылка собирается из фиксированной версии,
+      # а не из ответа API: при исчерпанном лимите он отдаёт объект без поля
+      # assets, отсюда был KeyError 'assets'.
+      - name: Установка OneScript
+        env:
+          ONESCRIPT_VERSION: 2.2.0
+        run: |
+          set -e
+          url="https://github.com/EvilBeaver/OneScript/releases/download/v${ONESCRIPT_VERSION}/OneScript-${ONESCRIPT_VERSION}-linux-x64.zip"
+          echo "asset: $url"
+          curl -sSfL -o oscript.zip "$url"
+          mkdir -p oscript
+          unzip -q oscript.zip -d oscript
+          bin=$(find oscript -maxdepth 3 -name oscript -type f | head -n 1)
+          [ -n "$bin" ] || { echo "::error::oscript не найден в архиве"; exit 1; }
+          chmod +x "$bin"
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" --version
+
+      - name: Прогон автотестов
+        run: |
+          set -e
+          ls -laR libs
+          lib=$(find libs -name '*Lin64*.so' -print -quit)
+          [ -n "$lib" ] || { echo "::error::в артефакте linux-bin-64 нет Lin64.so"; exit 1; }
+          oscript tests/oscript/runner.os --библиотека="$lib"
+
+      # GitFor1C в наборе Example/Forms/Autotests объявлен только для платформы
+      # 1С, поэтому здесь он проверяется отдельным сценарием (init → status →
+      # add → commit → info → find → close → open → history → checkout).
+      - name: Проверка GitFor1C
+        run: |
+          set -e
+          lib=$(find libs -name '*Lin64*.so' -print -quit)
+          [ -n "$lib" ] || { echo "::error::в артефакте linux-bin-64 нет Lin64.so"; exit 1; }
+          oscript tests/oscript/git.os --библиотека="$lib"
+
+  # needs — windows-build: проверяется только VanessaExtWin64.dll, поэтому нет
+  # смысла ждать упаковку AddIn.zip и GUI-автотест (ещё ~1.5 мин).
+  oscript-windows:
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Забрать Windows-библиотеку (Win64)
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-bin-64
+          path: libs
+
+      # Та же версия, что на Linux: self-contained сборка под .NET 8.
+      - name: Установка OneScript
+        shell: pwsh
+        env:
+          ONESCRIPT_VERSION: 2.2.0
+        run: |
+          $url = "https://github.com/EvilBeaver/OneScript/releases/download/v$env:ONESCRIPT_VERSION/OneScript-$env:ONESCRIPT_VERSION-win-x64.zip"
+          Write-Host "asset: $url"
+          Invoke-WebRequest $url -OutFile oscript.zip
+          Expand-Archive oscript.zip -DestinationPath oscript -Force
+          $exe = Get-ChildItem oscript -Recurse -Filter oscript.exe | Select-Object -First 1
+          if (-not $exe) { throw 'oscript.exe не найден в архиве' }
+          Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+          & $exe.FullName --version
+
+      - name: Прогон автотестов
+        shell: pwsh
+        run: |
+          Get-ChildItem libs -Recurse | Format-Table FullName
+          $library = Get-ChildItem libs -Recurse -Filter '*Win64*.dll' | Select-Object -First 1
+          if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
+          oscript 'tests/oscript/runner.os' "--библиотека=$($library.FullName)"
+
+      # GitFor1C вне платформы 1С — см. комментарий в oscript-linux.
+      - name: Проверка GitFor1C
+        shell: pwsh
+        run: |
+          $library = Get-ChildItem libs -Recurse -Filter '*Win64*.dll' | Select-Object -First 1
+          if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
+          oscript 'tests/oscript/git.os' "--библиотека=$($library.FullName)"

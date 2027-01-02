@@ -9,6 +9,7 @@
 #include <inspectable.h>
 #include <SDKDDKVer.h>
 #include <ObjectArray.h>
+#include <stdio.h>
 #include "Win10Desktops.h"
 
 #define VDA_VirtualDesktopCreated 5
@@ -33,124 +34,180 @@ BOOL registeredForNotifications = FALSE;
 
 DWORD idNotificationService = 0;
 
-void _RegisterService(BOOL force = FALSE) {
+static std::u16string g_lastDesktopError;
+
+static void SetDesktopError(const wchar_t* stage, HRESULT hr)
+{
+	wchar_t buf[256] = {};
+	swprintf_s(buf, 256, L"%s: HRESULT 0x%08X", stage, (unsigned)hr);
+	g_lastDesktopError.assign(reinterpret_cast<const char16_t*>(buf));
+}
+
+static void SetDesktopError(const wchar_t* stage)
+{
+	g_lastDesktopError.assign(reinterpret_cast<const char16_t*>(stage));
+}
+
+std::u16string GetLastDesktopError()
+{
+	return g_lastDesktopError;
+}
+
+// Возвращает false, если интерфейсы оболочки недоступны.
+// Исключений не бросает: вызывающие методы возвращают -1 / false / nullptr,
+// а причина сохраняется в g_lastDesktopError (см. GetLastDesktopError).
+// Освободить все интерфейсы оболочки и вернуть глобальное состояние в
+// исходное. Нужна и при принудительной перерегистрации, и при ошибке:
+// иначе «наполовину» инициализированный кэш (pServiceProvider есть, а
+// pDesktopManagerInternal ещё нет) следующий вызов считает рабочим и
+// разыменовывает nullptr. На Windows Server 2025 без проводника часть
+// QueryService отказывает, и это ровно тот случай.
+static void _ResetServices() {
+	if (pDesktopNotificationService) { pDesktopNotificationService->Release(); pDesktopNotificationService = nullptr; }
+	if (pinnedApps) { pinnedApps->Release(); pinnedApps = nullptr; }
+	if (viewCollection) { viewCollection->Release(); viewCollection = nullptr; }
+	if (pDesktopManager) { pDesktopManager->Release(); pDesktopManager = nullptr; }
+	if (pDesktopManagerInternal) { pDesktopManagerInternal->Release(); pDesktopManagerInternal = nullptr; }
+	if (pServiceProvider) { pServiceProvider->Release(); pServiceProvider = nullptr; }
+	listeners.clear();
+	registeredForNotifications = FALSE;
+}
+
+static bool _FailRegister(const wchar_t* stage, HRESULT hr) {
+	if (FAILED(hr)) {
+		SetDesktopError(stage, hr);
+	} else {
+		SetDesktopError(stage);
+	}
+	_ResetServices();
+	return false;
+}
+
+bool _RegisterService(BOOL force = FALSE) {
 	if (force) {
-		pServiceProvider = nullptr;
-		pDesktopManagerInternal = nullptr;
-		pDesktopManager = nullptr;
-		viewCollection = nullptr;
-		pinnedApps = nullptr;
-		pDesktopNotificationService = nullptr;
-		registeredForNotifications = FALSE;
+		_ResetServices();
 	}
 
 	if (pServiceProvider != nullptr) {
-		return;
+		// Полная инициализация — только когда есть все обязательные сервисы.
+		if (pDesktopManagerInternal != nullptr && pDesktopManager != nullptr
+			&& viewCollection != nullptr) {
+			return true;
+		}
+		// Прошлая попытка оборвалась на середине: кэш негодный, начинаем заново.
+		_ResetServices();
 	}
+
+	g_lastDesktopError.clear();
+
 	::CoInitialize(NULL);
-	::CoCreateInstance(
+	HRESULT hr = ::CoCreateInstance(
 		CLSID_ImmersiveShell, NULL, CLSCTX_LOCAL_SERVER,
 		__uuidof(IServiceProvider), (PVOID*)&pServiceProvider);
 
-	if (pServiceProvider == nullptr) {
-		throw u"FATAL ERROR: pServiceProvider is null";
+	if (FAILED(hr) || pServiceProvider == nullptr) {
+		return _FailRegister(L"CoCreateInstance(ImmersiveShell)", hr);
 	}
-	pServiceProvider->QueryService(__uuidof(IApplicationViewCollection), &viewCollection);
 
-	pServiceProvider->QueryService(__uuidof(IVirtualDesktopManager), &pDesktopManager);
+	hr = pServiceProvider->QueryService(__uuidof(IApplicationViewCollection), &viewCollection);
+	if (FAILED(hr) || viewCollection == nullptr) {
+		return _FailRegister(L"QueryService(IApplicationViewCollection)", hr);
+	}
 
+	hr = pServiceProvider->QueryService(__uuidof(IVirtualDesktopManager), &pDesktopManager);
+	if (FAILED(hr) || pDesktopManager == nullptr) {
+		return _FailRegister(L"QueryService(IVirtualDesktopManager)", hr);
+	}
+
+	// Необязательные сервисы: их отсутствие не блокирует работу с рабочими столами
 	pServiceProvider->QueryService(
 		CLSID_VirtualDesktopPinnedApps,
 		__uuidof(IVirtualDesktopPinnedApps), (PVOID*)&pinnedApps);
 
-	pServiceProvider->QueryService(
+	hr = pServiceProvider->QueryService(
 		CLSID_VirtualDesktopManagerInternal,
 		__uuidof(IVirtualDesktopManagerInternal), (PVOID*)&pDesktopManagerInternal);
-
-	if (viewCollection == nullptr) {
-		throw u"FATAL ERROR: viewCollection is null";
+	if (FAILED(hr) || pDesktopManagerInternal == nullptr) {
+		return _FailRegister(L"QueryService(IVirtualDesktopManagerInternal)", hr);
 	}
 
-	if (pDesktopManagerInternal == nullptr) {
-		throw u"FATAL ERROR: pDesktopManagerInternal is null";
-	}
-
-	// Notification service
-	HRESULT hrNotificationService = pServiceProvider->QueryService(
+	pServiceProvider->QueryService(
 		CLSID_IVirtualNotificationService,
 		__uuidof(IVirtualDesktopNotificationService),
 		(PVOID*)&pDesktopNotificationService);
+
+	return true;
 }
 
 int GetDesktopCount()
 {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 
 	IObjectArray *pObjectArray = nullptr;
 	HRESULT hr = pDesktopManagerInternal->GetDesktops(&pObjectArray);
-
-	if (SUCCEEDED(hr))
-	{
-		UINT count;
-		hr = pObjectArray->GetCount(&count);
-		pObjectArray->Release();
-		return count;
+	if (FAILED(hr) || pObjectArray == nullptr) {
+		return -1;
 	}
 
-	return -1;
+	UINT count = 0;
+	hr = pObjectArray->GetCount(&count);
+	pObjectArray->Release();
+	return SUCCEEDED(hr) ? (int)count : -1;
 }
 
 int GetDesktopNumberById(const GUID &desktopId) {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 
 	IObjectArray *pObjectArray = nullptr;
 	HRESULT hr = pDesktopManagerInternal->GetDesktops(&pObjectArray);
-	int found = -1;
-
-	if (SUCCEEDED(hr))
-	{
-		UINT count;
-		hr = pObjectArray->GetCount(&count);
-
-		if (SUCCEEDED(hr))
-		{
-			for (UINT i = 0; i < count; i++)
-			{
-				IVirtualDesktop *pDesktop = nullptr;
-
-				if (FAILED(pObjectArray->GetAt(i, __uuidof(IVirtualDesktop), (void**)&pDesktop)))
-					continue;
-
-				GUID id = { 0 };
-				if (SUCCEEDED(pDesktop->GetID(&id)) && id == desktopId)
-				{
-					found = i;
-					pDesktop->Release();
-					break;
-				}
-
-				pDesktop->Release();
-			}
-		}
-
-		pObjectArray->Release();
+	if (FAILED(hr) || pObjectArray == nullptr) {
+		return -1;
 	}
 
+	UINT count = 0;
+	hr = pObjectArray->GetCount(&count);
+	if (FAILED(hr)) {
+		pObjectArray->Release();
+		return -1;
+	}
+
+	int found = -1;
+	for (UINT i = 0; i < count; i++)
+	{
+		IVirtualDesktop *pDesktop = nullptr;
+
+		if (FAILED(pObjectArray->GetAt(i, __uuidof(IVirtualDesktop), (void**)&pDesktop)) || pDesktop == nullptr)
+			continue;
+
+		GUID id = { 0 };
+		if (SUCCEEDED(pDesktop->GetID(&id)) && id == desktopId)
+		{
+			found = i;
+			pDesktop->Release();
+			break;
+		}
+
+		pDesktop->Release();
+	}
+
+	pObjectArray->Release();
 	return found;
 }
 
 IVirtualDesktop* _GetDesktopByNumber(int number) {
-	_RegisterService();
+	if (!_RegisterService()) return nullptr;
 
 	IObjectArray *pObjectArray = nullptr;
 	HRESULT hr = pDesktopManagerInternal->GetDesktops(&pObjectArray);
 	IVirtualDesktop* found = nullptr;
 
-	if (SUCCEEDED(hr))
+	if (SUCCEEDED(hr) && pObjectArray != nullptr)
 	{
-		UINT count;
+		UINT count = 0;
 		hr = pObjectArray->GetCount(&count);
-		pObjectArray->GetAt(number, __uuidof(IVirtualDesktop), (void**)&found);
+		if (SUCCEEDED(hr) && number >= 0 && (UINT)number < count) {
+			pObjectArray->GetAt(number, __uuidof(IVirtualDesktop), (void**)&found);
+		}
 		pObjectArray->Release();
 	}
 
@@ -158,7 +215,7 @@ IVirtualDesktop* _GetDesktopByNumber(int number) {
 }
 
 GUID GetWindowDesktopId(HWND window) {
-	_RegisterService();
+	if (!_RegisterService()) return GUID{};
 
 	GUID pDesktopId = {};
 	pDesktopManager->GetWindowDesktopId(window, &pDesktopId);
@@ -167,7 +224,7 @@ GUID GetWindowDesktopId(HWND window) {
 }
 
 int GetWindowDesktopNumber(HWND window) {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 
 	GUID pDesktopId = {};
 	if (SUCCEEDED(pDesktopManager->GetWindowDesktopId(window, &pDesktopId))) {
@@ -178,7 +235,7 @@ int GetWindowDesktopNumber(HWND window) {
 }
 
 int IsWindowOnCurrentVirtualDesktop(HWND window) {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 
 	BOOL b;
 	if (SUCCEEDED(pDesktopManager->IsWindowOnCurrentVirtualDesktop(window, &b))) {
@@ -199,12 +256,14 @@ GUID GetDesktopIdByNumber(int number) {
 }
 
 int IsWindowOnDesktopNumber(HWND window, int number) {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 	IApplicationView* app = nullptr;
 	if (window == 0) {
 		return -1;
 	}
-	viewCollection->GetViewForHwnd(window, &app);
+	if (FAILED(viewCollection->GetViewForHwnd(window, &app)) || app == nullptr) {
+		return -1;
+	}
 	GUID desktopId = { 0 };
 	app->GetVirtualDesktopId(&desktopId);
 	GUID desktopCheckId = GetDesktopIdByNumber(number);
@@ -224,27 +283,37 @@ int IsWindowOnDesktopNumber(HWND window, int number) {
 }
 
 BOOL MoveWindowToDesktopNumber(HWND window, int number) {
-	_RegisterService();
+	if (!_RegisterService()) return false;
 	IVirtualDesktop* pDesktop = _GetDesktopByNumber(number);
 	if (window == 0) {
 		return false;
 	}
-	if (pDesktop != nullptr) {
-		GUID id = { 0 };
-		if (SUCCEEDED(pDesktop->GetID(&id))) {
-			IApplicationView* app = nullptr;
-			viewCollection->GetViewForHwnd(window, &app);
-			if (app != nullptr) {
-				pDesktopManagerInternal->MoveViewToDesktop(app, pDesktop);
-				return true;
+	if (pDesktop == nullptr) {
+		return false;
+	}
+
+	bool ok = false;
+	GUID id = { 0 };
+	if (SUCCEEDED(pDesktop->GetID(&id))) {
+		IApplicationView* app = nullptr;
+		if (SUCCEEDED(viewCollection->GetViewForHwnd(window, &app)) && app != nullptr) {
+			HRESULT hr = pDesktopManagerInternal->MoveViewToDesktop(app, pDesktop);
+			ok = SUCCEEDED(hr);
+			if (FAILED(hr)) {
+				SetDesktopError(L"MoveViewToDesktop", hr);
 			}
+			app->Release();
+		}
+		else {
+			SetDesktopError(L"GetViewForHwnd");
 		}
 	}
-	return false;
+	pDesktop->Release();
+	return ok;
 }
 
 int GetDesktopNumber(IVirtualDesktop *pDesktop) {
-	_RegisterService();
+	if (!_RegisterService()) return -1;
 
 	if (pDesktop == nullptr) {
 		return -1;
@@ -260,7 +329,7 @@ int GetDesktopNumber(IVirtualDesktop *pDesktop) {
 }
 
 IVirtualDesktop* GetCurrentDesktop() {
-	_RegisterService();
+	if (!_RegisterService()) return nullptr;
 
 	if (pDesktopManagerInternal == nullptr) {
 		return nullptr;
@@ -278,7 +347,7 @@ int GetCurrentDesktopNumber() {
 }
 
 IVirtualDesktop* CreateDesktopW() {
-	_RegisterService();
+	if (!_RegisterService()) return nullptr;
 
 	if (pDesktopManagerInternal == nullptr) {
 		return nullptr;
@@ -296,7 +365,7 @@ int CreateDesktopNumber() {
 }
 
 bool RemoveDesktopByNumber(int number, int fallback) {
-	_RegisterService();
+	if (!_RegisterService()) return false;
 
 	if (pDesktopManagerInternal == nullptr) {
 		return false;
@@ -315,48 +384,47 @@ bool RemoveDesktopByNumber(int number, int fallback) {
 }
 
 bool GoToDesktopNumber(int number) {
-	_RegisterService();
+	if (!_RegisterService()) return false;
 
 	if (pDesktopManagerInternal == nullptr) {
 		return false;
 	}
 
 	IVirtualDesktop* oldDesktop = GetCurrentDesktop();
-	GUID oldId = { 0 };
-	oldDesktop->GetID(&oldId);
-	oldDesktop->Release();
+	if (oldDesktop != nullptr) {
+		oldDesktop->Release();
+	}
 
 	IObjectArray *pObjectArray = nullptr;
 	HRESULT hr = pDesktopManagerInternal->GetDesktops(&pObjectArray);
-	int found = -1;
+	if (FAILED(hr) || pObjectArray == nullptr) {
+		return false;
+	}
+
+	UINT count = 0;
+	hr = pObjectArray->GetCount(&count);
+	if (FAILED(hr)) {
+		pObjectArray->Release();
+		return false;
+	}
 
 	bool ok = false;
-	if (SUCCEEDED(hr))
+	for (UINT i = 0; i < count; i++)
 	{
-		UINT count;
-		hr = pObjectArray->GetCount(&count);
+		IVirtualDesktop *pDesktop = nullptr;
 
-		if (SUCCEEDED(hr))
-		{
-			for (UINT i = 0; i < count; i++)
-			{
-				IVirtualDesktop *pDesktop = nullptr;
+		if (FAILED(pObjectArray->GetAt(i, __uuidof(IVirtualDesktop), (void**)&pDesktop)) || pDesktop == nullptr)
+			continue;
 
-				if (FAILED(pObjectArray->GetAt(i, __uuidof(IVirtualDesktop), (void**)&pDesktop)))
-					continue;
-
-				GUID id = { 0 };
-				pDesktop->GetID(&id);
-				if (i == number) {
-					hr = pDesktopManagerInternal->SwitchDesktop(pDesktop);
-					ok = SUCCEEDED(hr);
-				}
-
-				pDesktop->Release();
-			}
+		if (i == (UINT)number) {
+			hr = pDesktopManagerInternal->SwitchDesktop(pDesktop);
+			ok = SUCCEEDED(hr);
 		}
-		pObjectArray->Release();
+
+		pDesktop->Release();
 	}
+
+	pObjectArray->Release();
 	return ok;
 }
 
@@ -395,6 +463,11 @@ int64_t DesktopManager::GetWindowDesktopNumber(int64_t window)
 bool DesktopManager::MoveWindowToDesktopNumber(int64_t window, int64_t number)
 {
 	return ::MoveWindowToDesktopNumber((HWND)window, (int)number);
+}
+
+std::u16string DesktopManager::GetLastDesktopError()
+{
+	return ::GetLastDesktopError();
 }
 
 #endif//_WINDOWS

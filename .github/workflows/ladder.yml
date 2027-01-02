@@ -1,0 +1,132 @@
+name: ladder
+
+# Эксперимент «лестница»: hello world → полный VanessaExt.
+#
+# Отдельный workflow, а не job в build.yml, ровно из-за времени. В build.yml
+# linux-test зависит от job'а linux, а тот компилирует C++-компоненту и
+# юнит-тесты — час на прогон. Для эксперимента компиляция не нужна: .so уже
+# собрана, её артефакт linux-addin лежит в предыдущем прогоне. Поэтому здесь
+# один job: скачать готовый AddIn.zip из прошлого прогона, поставить платформу
+# и прогнать ступени лестницы. Ни сборки, ни Windows-конвейера.
+on:
+  push:
+    branches: [ci/ladder]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Прогон build.yml, из которого взять linux-addin (пусто — последний с артефактом)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ladder:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # Артефакт ищем сами, а не через «последний прогон build.yml»: сборка
+      # компоненты может быть успешной, а прогон в целом — красным (падал
+      # linux-test), и такие прогоны как раз самые частые. Признак годности —
+      # наличие артефакта linux-addin, а не conclusion прогона.
+      - name: Найти прогон с linux-addin
+        id: source
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}"
+          auth="Authorization: Bearer ${GITHUB_TOKEN}"
+
+          run_id="${RUN_ID:-}"
+          if [ -z "${run_id}" ]; then
+            ids=$(curl -fsS -H "${auth}" \
+              "${api}/actions/workflows/build.yml/runs?per_page=40" \
+              | jq -r '.workflow_runs[].id')
+            [ -n "${ids}" ] || { echo "::error::прогонов build.yml не найдено"; exit 1; }
+            for id in ${ids}; do
+              if curl -fsS -H "${auth}" "${api}/actions/runs/${id}/artifacts" \
+                | jq -e '[.artifacts[].name] | index("linux-addin")' >/dev/null; then
+                run_id="${id}"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "${run_id}" ]; then
+            echo "::error::ни в одном из последних прогонов build.yml нет артефакта linux-addin"
+            exit 1
+          fi
+          echo "беру linux-addin из прогона ${run_id}"
+          echo "run_id=${run_id}" >> "$GITHUB_OUTPUT"
+
+      - name: Забрать Linux-артефакт
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-addin
+          path: linux-addin
+          run-id: ${{ steps.source.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve platform branch
+        id: platform
+        run: |
+          set -e
+          git config --local --unset-all "http.https://github.com/.extraheader" || true
+          sha=$(git ls-remote https://github.com/lintest/tools1c.git refs/heads/platform-linux | cut -f1)
+          if [ -z "$sha" ]; then
+            echo "::error::не удалось получить SHA ветки platform-linux"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Кэш общий с build.yml, но GitHub отдаёт кэш, созданный в другой ветке,
+      # только если она базовая. Здесь ключ тот же, поэтому при прогоне на
+      # ci/gha-port архив платформы переиспользуется, а на отдельной ветке —
+      # скачивается заново. restore-keys страхуют от смены SHA ветки tools1c.
+      - name: Кэш платформы
+        uses: actions/cache@v5
+        with:
+          path: ~/1c/dist
+          key: p1c-linux-${{ steps.platform.outputs.sha }}
+          restore-keys: |
+            p1c-linux-
+
+      # Лестница не валит прогон: её цель — диагноз, а не зелёный чек.
+      # Итог уходит аннотацией, в сводку и артефактом ladder-report.txt.
+      - name: Лестница
+        env:
+          KEY_1CV8T: ${{ secrets.KEY_1CV8T }}
+          ADDIN_ZIP: ${{ github.workspace }}/linux-addin/AddIn.zip
+          LADDER: '1'
+        run: bash scripts/ci-linux-test.sh
+
+      - name: Выгрузка артефактов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: ladder
+          if-no-files-found: warn
+          path: |
+            ladder-report.txt
+            ladder-*.log
+            ladder-*-diag.txt
+            ladder-*.png
+            trace.log
+            /tmp/ci-trace.log
+            addin_path.txt
+            addin-ldd.txt
+            example.log
+            designer-*.log
+            stub.log
+            platform-logs
