@@ -142,8 +142,8 @@ jobs:
             bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so.debug
 
   # Упаковка Linux-артефакта и C++ юнит-тесты. Имя job'а — linux: от него
-  # зависят linux-test, windows и oscript-linux, а его outputs.version уходит
-  # в черновик релиза.
+  # зависят linux-test и windows, а его outputs.version уходит в черновик
+  # релиза. oscript-linux сюда НЕ ходит: ему достаточно linux-build.
   linux:
     needs: [linux-deps, linux-build]
     runs-on: ubuntu-latest
@@ -383,6 +383,7 @@ jobs:
   # Прогон автотестов компоненты в настоящем клиенте 1С под Linux.
   # Отдельный job, потому что нужен другой образ (webkitgtk 4.0 есть только
   # до 22.04) и своя тяжёлая инфраструктура: Xvfb с WM, платформа 1С, база.
+  # Ждёт упаковку, а не linux-build: проверяется именно AddIn.zip из артефакта.
   linux-test:
     needs: linux
     runs-on: ubuntu-22.04
@@ -676,14 +677,15 @@ jobs:
             ctest-junit.xml
             ctest-summary.md
 
-  # Компиляция Windows-компоненты идёт параллельно с Linux и параллельно сама
-  # с собой по разрядностям (matrix — два независимых раннера), но только после
-  # юнит-тестов: упаковка (job windows) стартует по готовым dll, а падение
-  # тестов больше не тратит час на сборку, которую всё равно не выпустить.
-  # Порядок блоков в YAML граф не задаёт: при равных needs GitHub всё равно
-  # рисует windows-build выше windows-tests — очерёдность задаётся только needs.
+  # Компиляция Windows-компоненты идёт параллельно с Linux, с юнит-тестами и
+  # параллельно сама с собой по разрядностям (matrix — два независимых раннера).
+  # windows-tests намеренно НЕ в needs: иначе 1.1 мин тестов сериализуются с
+  # 4.7 мин сборки. Упаковка (job windows) ждёт и сборку, и тесты, поэтому
+  # падение тестов всё равно не выпускает AddIn.zip.
+  # Порядок блоков в YAML граф не задаёт: при равных needs GitHub рисует
+  # windows-build выше windows-tests — очерёдность задаётся только needs.
   windows-build:
-    needs: [windows-deps, windows-tests]
+    needs: windows-deps
     strategy:
       fail-fast: false
       matrix:
@@ -734,10 +736,12 @@ jobs:
           if-no-files-found: error
           path: bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
 
-  # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки: AddIn.zip
-  # собирается из Windows-dll и Linux-.so, а .epf — уже из этого AddIn.zip.
+  # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки и юнит-тесты:
+  # AddIn.zip собирается из Windows-dll и Linux-.so, а .epf — уже из этого
+  # AddIn.zip. Юнит-тесты в needs — единственная точка, где они тормозят
+  # контур: падение тестов не должно выпускать артефакт.
   windows:
-    needs: [linux, windows-deps, windows-build]
+    needs: [linux, windows-deps, windows-build, windows-tests]
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
@@ -1141,19 +1145,24 @@ jobs:
   # Контур OneScript: та же компонента, но без платформы 1С и без GUI.
   # Нужен только нативный мост ScriptEngine.NativeApi, поэтому прогон идёт
   # на обычном раннере. Подробности — tests/oscript/runner.os.
+  #
+  # needs — linux-build, а не linux: этому job'у нужен только .so, а не
+  # упакованный AddIn.zip. Так он стартует на ~4 минуты раньше (не ждёт
+  # юнит-тесты, упаковку и смоук-тест) и ничего не теряет.
   oscript-linux:
-    needs: linux
+    needs: linux-build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Забрать Linux-артефакт
+      # Артефакт linux-bin-64 хранит раскладку bin64/…so — забираем как есть.
+      - name: Забрать Linux-библиотеку (Lin64)
         uses: actions/download-artifact@v7
         with:
-          name: linux-addin
-          path: linux-addin
+          name: linux-bin-64
+          path: libs
 
       # OneScript 2.2.0 — self-contained сборка под .NET 8: ни Mono, ни
       # отдельного dotnet не нужны. Ссылка собирается из фиксированной версии,
@@ -1178,9 +1187,10 @@ jobs:
       - name: Прогон автотестов
         run: |
           set -e
-          unzip -o -q linux-addin/AddIn.zip -d libs
-          ls -la libs
-          oscript tests/oscript/runner.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
+          ls -laR libs
+          lib=$(find libs -name '*Lin64*.so' -print -quit)
+          [ -n "$lib" ] || { echo "::error::в артефакте linux-bin-64 нет Lin64.so"; exit 1; }
+          oscript tests/oscript/runner.os --библиотека="$lib"
 
       # GitFor1C в наборе Example/Forms/Autotests объявлен только для платформы
       # 1С, поэтому здесь он проверяется отдельным сценарием (init → status →
@@ -1188,24 +1198,25 @@ jobs:
       - name: Проверка GitFor1C
         run: |
           set -e
-          oscript tests/oscript/git.os --библиотека="$(ls libs/*Lin64*.so | head -n 1)"
+          lib=$(find libs -name '*Lin64*.so' -print -quit)
+          [ -n "$lib" ] || { echo "::error::в артефакте linux-bin-64 нет Lin64.so"; exit 1; }
+          oscript tests/oscript/git.os --библиотека="$lib"
 
+  # needs — windows-build: проверяется только VanessaExtWin64.dll, поэтому нет
+  # смысла ждать упаковку AddIn.zip и GUI-автотест (ещё ~1.5 мин).
   oscript-windows:
-    needs: windows
-    # windows-джоба может упасть на GUI-автотесте, но AddIn.zip выгружается
-    # с if: always(). Быстрая проверка не должна зависеть от исхода GUI-тестов.
-    if: always()
+    needs: windows-build
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Забрать артефакт сборки
+      - name: Забрать Windows-библиотеку (Win64)
         uses: actions/download-artifact@v7
         with:
-          name: AddIn.zip
-          path: artifacts
+          name: windows-bin-64
+          path: libs
 
       # Та же версия, что на Linux: self-contained сборка под .NET 8.
       - name: Установка OneScript
@@ -1225,11 +1236,8 @@ jobs:
       - name: Прогон автотестов
         shell: pwsh
         run: |
-          $zip = Get-ChildItem artifacts -Recurse -Filter AddIn.zip | Select-Object -First 1
-          if (-not $zip) { throw 'не найден AddIn.zip в артефактах' }
-          Expand-Archive $zip.FullName -DestinationPath libs -Force
-          Get-ChildItem libs | Format-Table Name
-          $library = Get-ChildItem libs -Filter '*Win64*.dll' | Select-Object -First 1
+          Get-ChildItem libs -Recurse | Format-Table FullName
+          $library = Get-ChildItem libs -Recurse -Filter '*Win64*.dll' | Select-Object -First 1
           if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
           oscript 'tests/oscript/runner.os' "--библиотека=$($library.FullName)"
 
@@ -1237,6 +1245,6 @@ jobs:
       - name: Проверка GitFor1C
         shell: pwsh
         run: |
-          $library = Get-ChildItem libs -Filter '*Win64*.dll' | Select-Object -First 1
+          $library = Get-ChildItem libs -Recurse -Filter '*Win64*.dll' | Select-Object -First 1
           if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
           oscript 'tests/oscript/git.os' "--библиотека=$($library.FullName)"
