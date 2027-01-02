@@ -1336,6 +1336,7 @@ jobs:
           "$bin" --version
 
       - name: Прогон автотестов
+        id: autotests
         run: |
           set -e
           ls -laR libs
@@ -1347,11 +1348,45 @@ jobs:
       # 1С, поэтому здесь он проверяется отдельным сценарием (init → status →
       # add → commit → info → find → close → open → history → checkout).
       - name: Проверка GitFor1C
+        id: git
         run: |
           set -e
           lib=$(find libs -name '*Lin64*.so' -print -quit)
           [ -n "$lib" ] || { echo "::error::в артефакте linux-bin-64 нет Lin64.so"; exit 1; }
           oscript tests/oscript/git.os --библиотека="$lib"
+
+      # Сводка: тот же скрипт, что у контуров 1С. --expect здесь НЕ задаётся:
+      # набор зависит от платформы (вне 1С часть тестов не объявляется),
+      # а вердикт даёт код возврата oscript — он же и валит job. Хардкод
+      # числа тестов в двух местах уже один раз разошёлся с набором.
+      - name: Отчёт по тестам
+        if: always()
+        run: |
+          python3 scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl \
+            --junit junit-oscript-linux.xml --summary oscript-summary.md \
+            --title 'Автотесты OneScript (Linux)'
+          if [ -f oscript-summary.md ]; then
+            cat oscript-summary.md >> "$GITHUB_STEP_SUMMARY"
+            # Зелёная таблица не должна прятать упавшую проверку GitFor1C:
+            # она отдельный сценарий и в отчёт раннера не попадает.
+            if [ "${{ steps.git.outcome }}" != "success" ]; then
+              printf '\n**Проверка GitFor1C: %s** — см. лог шага.\n' \
+                "${{ steps.git.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      # Отчёт и JUnit — в артефакт: в сводке видна таблица, а причина
+      # падения разбирается по этим файлам.
+      - name: Выгрузка отчёта
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: oscript-linux-report
+          if-no-files-found: warn
+          path: |
+            tests-report.jsonl
+            junit-oscript-linux.xml
+            oscript-summary.md
 
   # needs — windows-build: проверяется только VanessaExtWin64.dll, поэтому нет
   # смысла ждать упаковку AddIn.zip и GUI-автотест (ещё ~1.5 мин).
@@ -1385,6 +1420,7 @@ jobs:
           & $exe.FullName --version
 
       - name: Прогон автотестов
+        id: autotests
         shell: pwsh
         run: |
           Get-ChildItem libs -Recurse | Format-Table FullName
@@ -1394,8 +1430,38 @@ jobs:
 
       # GitFor1C вне платформы 1С — см. комментарий в oscript-linux.
       - name: Проверка GitFor1C
+        id: git
         shell: pwsh
         run: |
           $library = Get-ChildItem libs -Recurse -Filter '*Win64*.dll' | Select-Object -First 1
           if (-not $library) { throw 'не найден VanessaExtWin64.dll' }
           oscript 'tests/oscript/git.os' "--библиотека=$($library.FullName)"
+
+      # Сводка: тот же скрипт, что у контуров 1С, но без --expect — вердикт
+      # даёт код возврата oscript (см. комментарий в oscript-linux).
+      - name: Отчёт по тестам
+        if: always()
+        shell: pwsh
+        run: |
+          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
+            --junit junit-oscript-windows.xml --summary oscript-summary.md `
+            --title 'Автотесты OneScript (Windows)'
+          if (Test-Path oscript-summary.md) {
+            Get-Content oscript-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            # Зелёная таблица не должна прятать упавшую проверку GitFor1C.
+            if ('${{ steps.git.outcome }}' -ne 'success') {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 `
+                -Value "`n**Проверка GitFor1C: ${{ steps.git.outcome }}** — см. лог шага."
+            }
+          }
+
+      - name: Выгрузка отчёта
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: oscript-windows-report
+          if-no-files-found: warn
+          path: |
+            tests-report.jsonl
+            junit-oscript-windows.xml
+            oscript-summary.md
