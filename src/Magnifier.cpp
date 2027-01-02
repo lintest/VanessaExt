@@ -135,12 +135,25 @@ void Magnifier::Show(int x, int y, int w, int h, double z, int f)
 	HANDLE hThread = CreateThread(0, NULL, MagnifierThreadProc, (LPVOID)data, NULL, NULL);
 	if (hThread) CloseHandle(hThread);
 	else delete data;
+
+	// Окно создаётся в отдельном потоке. Без ожидания снимок экрана, сделанный
+	// сразу после ПоказатьУвеличение, может не застать лупу, и НайтиНаЭкране
+	// вернёт случайное совпадение.
+	for (int i = 0; i < 400 && !FindWindow(wsMagnifierName, NULL); ++i) ::Sleep(5);
 }
 
 void Magnifier::Hide()
 {
 	auto hWnd = FindWindow(wsMagnifierName, NULL);
-	if (hWnd) PostMessage(hWnd, WM_DESTROY, 0, 0);
+	if (!hWnd) return;
+
+	PostMessage(hWnd, WM_DESTROY, 0, 0);
+
+	// PostMessage асинхронный: поток лупы ещё должен выйти из цикла сообщений
+	// и вызвать MagUninitialize, а окно — исчезнуть с экрана. Пока Hide
+	// возвращал управление сразу, снимок экрана после СкрытьУвеличение ловил
+	// остатки лупы — отсюда флак автотеста «Увеличение экрана».
+	for (int i = 0; i < 400 && IsWindow(hWnd); ++i) ::Sleep(5);
 }
 
 #endif //_WINDOWS
