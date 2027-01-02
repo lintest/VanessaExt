@@ -69,7 +69,7 @@ jobs:
             boost_1_92_0/boost
             boost_1_92_0/stage/lib
             RE-flex
-          key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
 
       # ubuntu:18.04 + gcc-7 — это и есть ABI-базовая линия артефакта
       # (glibc 2.27 / GLIBCXX 3.4.25). Менять образ нельзя: на более свежем
@@ -120,7 +120,7 @@ jobs:
             boost_1_92_0/boost
             boost_1_92_0/stage/lib
             RE-flex
-          key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
 
       # Аргумент — разрядность: соберётся только она, зависимости уже лежат в
       # workspace из кэша (если кэш промахнулся, они дособерутся на месте).
@@ -222,7 +222,7 @@ jobs:
             boost_1_92_0/boost
             boost_1_92_0/stage/lib
             RE-flex
-          key: lin-deps-ocv452-boost192-reflex301-${{ hashFiles('Build.OpenCV.sh') }}
+          key: lin-deps-ocv452-boost192-reflex650-${{ hashFiles('Build.OpenCV.sh') }}
 
       # Страховка от промаха кэша (eviction, смена ключа): linux-deps кладёт
       # зависимости в кэш, но если архива нет — юнит-тесты упали бы на
@@ -602,26 +602,30 @@ jobs:
             libgit2-1.1.0
             libssh2-1.9.0
             RE-flex
-          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
 
-      # RE-flex в репозитории — gitlink без .gitmodules, после checkout это
-      # пустая папка. CMakeLists.txt ждёт RE-flex/bin/win64/reflex.exe, а в
-      # ветке master форка готовый бинарник уже лежит. Собирать его MinGW-ом
-      # не нужно и опасно: build.sh падает на posix_memalign (в mingw-w64 он
-      # объявлен только при _POSIX_C_SOURCE). Исходники lib/ и unicode/ из
-      # этого же клона всё равно компилируются в составе нашей цели.
+      # RE-flex в индексе не хранится (.gitignore) — после checkout это пустая
+      # папка. CMakeLists.txt ждёт RE-flex/bin/win64/reflex.exe. Берём
+      # форк lintest/RE-flex (он поднят до upstream 6.5.0): готовые reflex.exe
+      # для win32/win64 лежат в git самого репозитория — «included for
+      # convenience», — поэтому на Windows достаточно клонировать нужную ветку,
+      # MSVC-сборка ради одного генератора только удлинит шаг. MinGW-ом собирать
+      # нельзя: build.sh падает на posix_memalign (в mingw-w64 он объявлен
+      # только при _POSIX_C_SOURCE). Исходники lib/ и unicode/ из этого же
+      # клона всё равно компилируются в составе нашей цели. Версию поднимать
+      # вместе с REFLEX_EXPECTED в scripts/ci-linux-build.sh и ключами кэша
+      # reflex650.
       - name: RE-flex
         if: steps.deps-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -e
           git config --local --unset-all "http.https://github.com/.extraheader" || true
-          if [ ! -f RE-flex/bin/win64/reflex.exe ]; then
-            rm -rf RE-flex
-            git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
-          fi
-          ls -la RE-flex/bin/win64
+          rm -rf RE-flex
+          git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
           test -f RE-flex/bin/win64/reflex.exe
+          # Версия проверяется явно: другой RE-flex меняет токенизацию Gherkin.
+          ./RE-flex/bin/win64/reflex.exe -V | head -n1 | grep -q "reflex 6.5"
 
       - name: OpenCV 4.5.2
         if: steps.deps-cache.outputs.cache-hit != 'true'
@@ -696,7 +700,7 @@ jobs:
             libgit2-1.1.0
             libssh2-1.9.0
             RE-flex
-          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
 
       - name: Юнит-тесты C++
         shell: cmd
@@ -769,7 +773,7 @@ jobs:
             libgit2-1.1.0
             libssh2-1.9.0
             RE-flex
-          key: win-deps-v3-ocv452-boost192-git2110-reflex301-${{ hashFiles('Build.OpenCV.bat') }}
+          key: win-deps-v3-ocv452-boost192-git2110-reflex650-${{ hashFiles('Build.OpenCV.bat') }}
 
       - name: Сборка Win${{ matrix.arch }}
         shell: cmd

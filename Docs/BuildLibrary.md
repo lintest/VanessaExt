@@ -35,7 +35,35 @@ cd VanessaExt
 ./build.sh
 ```
 
-### Сборка в CI
+### RE-flex (парсер Gherkin)
+
+RE-flex берётся из форка `lintest/RE-flex` (ветка `master`), который поднят до
+upstream `6.5.0` (коммит `c06bb16`). Раньше форк стоял на `v3.0.1` — с тех пор
+в upstream появились SIMD-матчер, обновлённые Unicode-таблицы и новые файлы
+`lib/simd.cpp`, `unicode/letter_case.cpp`, `unicode/composer.cpp`.
+
+* Linux — `scripts/ci-linux-build.sh` клонирует форк и собирает `bin/reflex`
+  скриптом `./build.sh` внутри контейнера `ubuntu:18.04`;
+* Windows — готовые `bin/win32/reflex.exe` и `bin/win64/reflex.exe` лежат в git
+  самого репозитория, поэтому шаг «RE-flex» в `windows-deps` только клонирует
+  ветку;
+* исходники `lib/` и `unicode/` компилируются в составе цели `GherkinLexer`
+  (см. `CMakeLists.txt`); состав файлов должен соответствовать
+  `RE-flex/lib/Make`. Файлы под AVX2/AVX512BW не подключены: им нужны
+  отдельные флаги компилятора.
+
+Версия не просто ожидается, а проверяется: оба шага (Linux и Windows) сверяют
+вывод `reflex -V` с `6.5`/`REFLEX_EXPECTED` и падают при расхождении — другой
+RE-flex меняет токенизацию Gherkin, и такое расхождение лучше поймать сразу,
+чем в автотестах.
+
+При обновлении версии синхронно меняются: `REFLEX_EXPECTED` в
+`scripts/ci-linux-build.sh`, версия в шаге «RE-flex» в
+`.github/workflows/build.yml` и ключи кэша `reflex650` (Linux — 3 места,
+Windows — 3 места). После обновления обязательно прогоняются тесты парсера:
+новые Unicode-таблицы могут изменить токенизацию на граничных случаях.
+
+## Сборка в CI
 
 Основной контур — GitHub Actions, файл `.github/workflows/build.yml`:
 
@@ -67,7 +95,7 @@ Linux и Windows собираются параллельно: у `windows-deps` 
 
 Зависимости между job'ами передаются через кэш GitHub Actions, поэтому промах
 кэша — это не только медленно, но и повод упасть: CMake не найдёт Boost.
-Кэш-ключ `lin-deps-ocv452-boost192-reflex301-*` общий у `linux-deps`,
+Кэш-ключ `lin-deps-ocv452-boost192-reflex650-*` общий у `linux-deps`,
 `linux-build` и `linux`, кэш Windows (`win-deps-v3-*`) — у `windows-deps`,
 `windows-build`, `windows-tests` и `windows`. Ключ меняется только вместе с
 версиями зависимостей или скриптом сборки, поэтому при обычной правке кода

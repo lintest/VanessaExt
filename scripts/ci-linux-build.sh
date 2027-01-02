@@ -111,22 +111,30 @@ compile() {
 }
 
 echo "== RE-flex"
-# RE-flex в репозитории — gitlink (подмодуль): после checkout это пустая папка,
-# поэтому проверяем именно наличие .git, а не каталога.
-# Готовый bin/reflex приходит из кэша CI — тогда клон и сборка не нужны.
+# Источник — форк lintest/RE-flex, обновлённый до upstream 6.5.0: форк — наша
+# копия, поэтому сборка не зависит от доступности Genivia и может нести свои
+# патчи. RE-flex в индексе не хранится (.gitignore) — после checkout это пустая
+# папка, поэтому проверяем именно наличие bin/reflex. Готовый бинарник
+# приходит из кэша CI — тогда клон и сборка не нужны. В самом репозитории лежат
+# только win32/win64 reflex.exe, под Linux собираем из исходников.
+REFLEX_EXPECTED="6.5"
 if [ ! -x RE-flex/bin/reflex ]; then
-  if [ ! -d RE-flex/.git ]; then
-    rm -rf RE-flex
-    git clone -q --branch=master --depth=1 https://github.com/lintest/RE-flex.git RE-flex
-  fi
+  rm -rf RE-flex
+  git clone -q --branch=master --depth=1 \
+    https://github.com/lintest/RE-flex.git RE-flex
   (
     cd RE-flex
-    git checkout -q -B version v3.0.1
     ./clean.sh
     ./build.sh
   )
 else
   echo "RE-flex/bin/reflex уже собран — пропускаю"
+fi
+# Версия проверяется явно: другой RE-flex меняет токенизацию Gherkin, и тихое
+# расхождение с ожидаемым тегом лучше поймать здесь, а не в автотестах.
+if ! RE-flex/bin/reflex -V | head -n1 | grep -q "reflex $REFLEX_EXPECTED"; then
+  echo "RE-flex: ожидался $REFLEX_EXPECTED, получено: $(RE-flex/bin/reflex -V | head -n1)" >&2
+  exit 1
 fi
 
 echo "== OpenCV"

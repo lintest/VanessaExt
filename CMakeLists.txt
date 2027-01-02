@@ -33,6 +33,11 @@ if(WITH_GHERKIN)
 		VERBATIM
 	)
 
+	# Состав повторяет RE-flex/lib/Make версии 6.5: simd.cpp, letter_case.cpp и
+	# composer.cpp появились после 3.0.1, без них линковка падает на
+	# неразрешённых символах. Файлы под AVX2/AVX512BW (matcher_avx2.cpp,
+	# simd_avx2.cpp и т.п.) намеренно не подключены: им нужны отдельные флаги
+	# компилятора (/arch:AVX2, -mavx2), а для разбора Gherkin выигрыша нет.
 	set(GherkinLexer_SRCS
 		RE-flex/lib/convert.cpp
 		RE-flex/lib/debug.cpp
@@ -41,10 +46,13 @@ if(WITH_GHERKIN)
 		RE-flex/lib/matcher.cpp
 		RE-flex/lib/pattern.cpp
 		RE-flex/lib/posix.cpp
+		RE-flex/lib/simd.cpp
 		RE-flex/lib/unicode.cpp
 		RE-flex/lib/utf8.cpp
 		RE-flex/unicode/block_scripts.cpp
+		RE-flex/unicode/composer.cpp
 		RE-flex/unicode/language_scripts.cpp
+		RE-flex/unicode/letter_case.cpp
 		RE-flex/unicode/letter_scripts.cpp
 		src/GherkinParser.cpp
 		gherkin.lex.cpp
