@@ -10,12 +10,16 @@ name: build
 # шаги джобы, а не возвращаем второй CI.
 on:
   push:
-    branches: [develop, master]
+    # develop как долгоживущей ветки больше нет: всё идёт в master через PR.
+    branches: [master]
   pull_request:
   workflow_dispatch:
 
+# Права минимальны на весь workflow: write нужен только джобе, которая
+# создаёт черновик релиза (см. permissions в джобе windows). Остальные джобы
+# ничего не пишут в репозиторий, и давать им contents: write незачем.
 permissions:
-  contents: write
+  contents: read
 
 # Новый пуш в ту же ветку отменяет предыдущий прогон.
 concurrency:
@@ -26,22 +30,20 @@ env:
   PROJECT_NAME: VanessaExt
 
 jobs:
-  # Зависимости Linux собираются ОДИН раз и кладутся в кэш: дальше две
-  # параллельные сборки (Lin32, Lin64) и упаковка только восстанавливают его.
-  # Симметрично windows-deps — иначе промах кэша означал бы одновременную
-  # сборку OpenCV и Boost на обоих раннерах: дольше и вдвое больше диска.
-  linux-deps:
+  # Быстрые проверки репозитория: секунды, но падать они должны ДО того, как
+  # начнётся сборка зависимостей. Раньше проверка BOM жила первым шагом
+  # linux-deps и валила только Linux-ветку: windows-джобы от неё не зависели и
+  # узнавали о проблеме через 40+ минут, уже после сборки OpenCV и Boost
+  # (так и случилось в прогоне 122).
+  lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v5
 
       # .ps1 обязаны лежать в UTF-8 с BOM: Windows PowerShell 5.1 читает файл без
-      # BOM как ANSI, и кириллица в комментариях ломает разбор. Именно так в
-      # прогоне 122 упал шаг «version.h» во всех windows-джобах: manifest.ps1
-      # оказался без BOM после правки. Проверка стоит первой и дешёвая — упасть
-      # за секунды лучше, чем после сборки зависимостей.
+      # BOM как ANSI, и кириллица в комментариях ломает разбор.
       - name: BOM в .ps1
         run: |
           set -e
@@ -53,6 +55,30 @@ jobs:
             fi
           done
           exit $fail
+
+      # YAML workflow'ов правится руками, и опечатка в отступе стоит целого
+      # прогона: GitHub показывает «workflow invalid» уже после пуша.
+      - name: Синтаксис workflow
+        run: |
+          set -e
+          python3 -m pip install --quiet pyyaml
+          for f in .github/workflows/*.yml .github/workflows/*.yaml; do
+            [ -e "$f" ] || continue
+            python3 -c "import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding='utf-8'))" "$f"
+            echo "ok: $f"
+          done
+
+  # Зависимости Linux собираются ОДИН раз и кладутся в кэш: дальше две
+  # параллельные сборки (Lin32, Lin64) и упаковка только восстанавливают его.
+  # Симметрично windows-deps — иначе промах кэша означал бы одновременную
+  # сборку OpenCV и Boost на обоих раннерах: дольше и вдвое больше диска.
+  linux-deps:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
 
       # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
       # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
@@ -566,6 +592,7 @@ jobs:
   # Если бы каждый собирал их сам, промах кэша означал бы три одновременные
   # сборки OpenCV и Boost — дольше и вдвое больше диска.
   windows-deps:
+    needs: lint
     runs-on: windows-latest
     timeout-minutes: 120
     outputs:
@@ -829,6 +856,10 @@ jobs:
     needs: [linux, windows-deps, windows-build, windows-tests]
     runs-on: windows-latest
     timeout-minutes: 90
+    # Единственная джоба, которой нужна запись: черновик релиза создаёт тег и
+    # загружает файлы. Объявлено здесь, а не на весь workflow.
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
