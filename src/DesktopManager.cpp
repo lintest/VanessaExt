@@ -53,6 +53,40 @@ std::u16string GetLastDesktopError()
 	return g_lastDesktopError;
 }
 
+// COM инициализируется один раз на процесс и в модели STA: ImmersiveShell —
+// LOCAL_SERVER, и в MTA CoCreateInstance вернёт ошибку с невнятной причиной.
+// Флаг нужен, чтобы не копить счётчик инициализаций: раньше CoInitialize
+// вызывался на каждом входе в _RegisterService и ни разу не паровался.
+static bool g_comInitialized = false;
+
+static bool _InitComOnce() {
+	if (g_comInitialized) {
+		return true;
+	}
+	HRESULT hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	if (hr == RPC_E_CHANGED_MODE) {
+		// Поток уже инициализирован в MTA — переинициализировать нельзя, и
+		// повторять попытку на каждом вызове бессмысленно.
+		SetDesktopError(L"CoInitializeEx: поток в MTA (RPC_E_CHANGED_MODE)");
+		return false;
+	}
+	if (FAILED(hr)) {
+		SetDesktopError(L"CoInitializeEx", hr);
+		return false;
+	}
+	// S_FALSE — COM уже был инициализирован этим же потоком в той же модели,
+	// но счётчик всё равно увеличен: парный CoUninitialize нужен и здесь.
+	g_comInitialized = true;
+	return true;
+}
+
+static void _UninitCom() {
+	if (g_comInitialized) {
+		::CoUninitialize();
+		g_comInitialized = false;
+	}
+}
+
 // Возвращает false, если интерфейсы оболочки недоступны.
 // Исключений не бросает: вызывающие методы возвращают -1 / false / nullptr,
 // а причина сохраняется в g_lastDesktopError (см. GetLastDesktopError).
@@ -80,10 +114,19 @@ static bool _FailRegister(const wchar_t* stage, HRESULT hr) {
 		SetDesktopError(stage);
 	}
 	_ResetServices();
+	// Регистрация не удалась — интерфейсов не осталось, и парный CoUninitialize
+	// вернёт счётчик COM в исходное состояние. Следующий вызов инициализирует
+	// COM заново.
+	_UninitCom();
 	return false;
 }
 
 bool _RegisterService(BOOL force = FALSE) {
+	// Ошибка описывает последнюю операцию, поэтому на входе она всегда пуста:
+	// иначе после успешной перерегистрации ПолучитьОшибкуРабочихСтолов
+	// возвращал бы причину прошлого, уже отработавшего сбоя.
+	g_lastDesktopError.clear();
+
 	if (force) {
 		_ResetServices();
 	}
@@ -98,9 +141,10 @@ bool _RegisterService(BOOL force = FALSE) {
 		_ResetServices();
 	}
 
-	g_lastDesktopError.clear();
+	if (!_InitComOnce()) {
+		return false;
+	}
 
-	::CoInitialize(NULL);
 	HRESULT hr = ::CoCreateInstance(
 		CLSID_ImmersiveShell, NULL, CLSCTX_LOCAL_SERVER,
 		__uuidof(IServiceProvider), (PVOID*)&pServiceProvider);
@@ -265,48 +309,51 @@ int IsWindowOnDesktopNumber(HWND window, int number) {
 		return -1;
 	}
 	GUID desktopId = { 0 };
-	app->GetVirtualDesktopId(&desktopId);
-	GUID desktopCheckId = GetDesktopIdByNumber(number);
+	HRESULT hr = app->GetVirtualDesktopId(&desktopId);
 	app->Release();
+	if (FAILED(hr)) {
+		return -1;
+	}
+
+	// Идентификатор искомого стола берётся один раз: GetDesktopIdByNumber —
+	// это полный GetDesktops плюс линейный поиск, второй вызов ничего не менял.
+	GUID desktopCheckId = GetDesktopIdByNumber(number);
 	if (desktopCheckId == GUID_NULL || desktopId == GUID_NULL) {
 		return -1;
 	}
 
-	if (GetDesktopIdByNumber(number) == desktopId) {
-		return 1;
-	}
-	else {
-		return 0;
-	}
-	
-	return -1;
+	return desktopId == desktopCheckId ? 1 : 0;
 }
 
 BOOL MoveWindowToDesktopNumber(HWND window, int number) {
 	if (!_RegisterService()) return false;
-	IVirtualDesktop* pDesktop = _GetDesktopByNumber(number);
+
+	// Проверка окна — до _GetDesktopByNumber: та возвращает владеющую ссылку,
+	// и при раннем возврате её пришлось бы освобождать в каждой ветке. Раньше
+	// ветка window == 0 как раз её и теряла.
 	if (window == 0) {
+		SetDesktopError(L"MoveWindowToDesktopNumber: window == 0");
 		return false;
 	}
+
+	IVirtualDesktop* pDesktop = _GetDesktopByNumber(number);
 	if (pDesktop == nullptr) {
+		SetDesktopError(L"MoveWindowToDesktopNumber: рабочий стол не найден");
 		return false;
 	}
 
 	bool ok = false;
-	GUID id = { 0 };
-	if (SUCCEEDED(pDesktop->GetID(&id))) {
-		IApplicationView* app = nullptr;
-		if (SUCCEEDED(viewCollection->GetViewForHwnd(window, &app)) && app != nullptr) {
-			HRESULT hr = pDesktopManagerInternal->MoveViewToDesktop(app, pDesktop);
-			ok = SUCCEEDED(hr);
-			if (FAILED(hr)) {
-				SetDesktopError(L"MoveViewToDesktop", hr);
-			}
-			app->Release();
+	IApplicationView* app = nullptr;
+	if (SUCCEEDED(viewCollection->GetViewForHwnd(window, &app)) && app != nullptr) {
+		HRESULT hr = pDesktopManagerInternal->MoveViewToDesktop(app, pDesktop);
+		ok = SUCCEEDED(hr);
+		if (FAILED(hr)) {
+			SetDesktopError(L"MoveViewToDesktop", hr);
 		}
-		else {
-			SetDesktopError(L"GetViewForHwnd");
-		}
+		app->Release();
+	}
+	else {
+		SetDesktopError(L"GetViewForHwnd");
 	}
 	pDesktop->Release();
 	return ok;
@@ -390,9 +437,11 @@ bool GoToDesktopNumber(int number) {
 		return false;
 	}
 
-	IVirtualDesktop* oldDesktop = GetCurrentDesktop();
-	if (oldDesktop != nullptr) {
-		oldDesktop->Release();
+	// Отрицательный номер не совпадёт ни с одним индексом, а приведение к UINT
+	// превратило бы его в огромное значение.
+	if (number < 0) {
+		SetDesktopError(L"GoToDesktopNumber: отрицательный номер рабочего стола");
+		return false;
 	}
 
 	IObjectArray *pObjectArray = nullptr;
