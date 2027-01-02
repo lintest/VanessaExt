@@ -28,6 +28,26 @@ XxCompile.bat
 manifest.xml
 *.log
 *.epf
+/app_port.txt
+/dumps/
+/success.txt
+/tests-report.jsonl
+/tests-report.json
+/tests-summary.md
+/junit-1c*.xml
+/stub.pid
 *.o
 *.d
 *.so
+/_local*
+/_ci_tmp/
+/.ci-art*/
+/libs/
+/load.out
+/out.txt
+
+# Клонируется в CI (шаг «RE-flex»), в индексе не хранится
+/RE-flex
+
+# Байткод Python от scripts/*.py (ci-tests-report.py)
+__pycache__/
