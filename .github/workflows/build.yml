@@ -10,9 +10,7 @@ name: build
 # шаги джобы, а не возвращаем второй CI.
 on:
   push:
-    # ci/gha-clean — временная ветка для проверки контура; перед вливанием в
-    # develop строку убрать (так же убирали ci/gha-port в d0db1f6).
-    branches: [develop, master, ci/gha-clean]
+    branches: [develop, master]
   pull_request:
   workflow_dispatch:
 
