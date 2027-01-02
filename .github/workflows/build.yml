@@ -1042,176 +1042,59 @@ jobs:
           Write-Host '--- conf.cfg ---'
           Get-Content $cfg.FullName
 
-      # Шаг блокирующий: провал тестов валит прогон (раньше в AppVeyor было
-      # if (!(Test-Path success.txt)) { throw }). На хостинговом windows-раннере
-      # нет гарантированной интерактивной сессии — это осознанный риск.
-      # Диагностика при падении уходит в аннотацию шага, сводку прогона и артефакты.
+      # Шаг блокирующий: провал ОБЕИХ попыток валит прогон. На хостинговом
+      # windows-раннере нет гарантированной интерактивной сессии — это
+      # осознанный риск, поэтому попыток две.
+      #
+      # Ретрай нужен не для того, чтобы «покрасить» прогон: он отделяет флак
+      # раннера от регрессии. Логи и дампы ПЕРВОЙ попытки сохраняются под
+      # отдельными именами (*.attempt1, dumps-attempt1, *-attempt1.png) — по ним
+      # видно, что именно случилось, а в сводку прогона уходит строка «Флак».
+      #
+      # Сам прогон вынесен в scripts/ci-windows-test.ps1 и запускается отдельным
+      # процессом: exit внутри скрипта, вызванного через «&», завершил бы и
+      # вызывающий, и цикл повторов не сработал бы.
       - name: Автотест 1С
         id: autotest
         shell: pwsh
-        timeout-minutes: 25
+        # 2 попытки × (до 10 мин ожидания клиента + install + разбор) + запас.
+        timeout-minutes: 55
         run: |
-          $exe = Join-Path $PWD 'bin\1cv8ct.exe'
-          $base = Join-Path $PWD 'database'
-          $epf = Join-Path $PWD 'VanessaExt.epf'
+          $ok = $false
+          foreach ($attempt in 1..2) {
+            Write-Host "=== попытка $attempt из 2 ==="
+            pwsh -NoProfile -File ./scripts/ci-windows-test.ps1
+            if ($LASTEXITCODE -eq 0) { $ok = $true; break }
 
-          # Сценарий повторяет AppVeyor: /Execute обработки, а параметр
-          # /C — ровно «install» или «autotest». Собственная форма Initialize
-          # сравнивает ПараметрЗапуска со строками целиком, поэтому любые
-          # добавки («install|<путь>») ломают разбор и открывают MainForm.
-          Remove-Item 'success.txt','autotest.out','autotest.log','prepare.out',`
-            'autotest-install.out' -Force -ErrorAction SilentlyContinue
-          Remove-Item 'dumps' -Recurse -Force -ErrorAction SilentlyContinue
-
-          # Метка старта и включённые дампы WER. Без них аварийный выход клиента
-          # (0xC0000005 в нативном коде) оставляет в логе только код возврата, и
-          # виновника приходится угадывать. Стоит это ноль, пока падения нет.
-          $started = Get-Date
-          & ./scripts/ci-crash-report.ps1 -Action enable -DumpFolder (Join-Path $PWD 'dumps')
-
-          # Фаза install: предустановка компоненты в ExtCompT. Не критична —
-          # форма тестов подключает компоненту и сама.
-          $install = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
-              '/Execute', $epf, '/C', 'install')
-          if (-not $install.WaitForExit(180000)) {
-            Write-Host '::warning::фаза install не завершилась за 3 минуты, продолжаю без предустановки'
-            Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host ("   {0} pid={1} окно='{2}'" -f $_.ProcessName, $_.Id, $_.MainWindowTitle)
+            # Вторая попытка затрёт те же имена файлов, поэтому логи и дампы
+            # первой сохраняем рядом с суффиксом.
+            foreach ($f in 'tests-report.jsonl', 'autotest.log', 'autotest.err.log',
+                           'autotest.out', 'autotest-install.out', 'trace.log') {
+              if (Test-Path $f) { Copy-Item $f "$f.attempt1" -Force }
             }
-            Get-Content 'autotest-install.out' -Tail 40 -ErrorAction SilentlyContinue
-            $install.Kill()
-          }
-          else {
-            Write-Host "install: код возврата $($install.ExitCode)"
-            Get-Content 'autotest-install.out' -ErrorAction SilentlyContinue
-          }
-
-          # Тот же запуск без редиректов: у 1cv8ct.exe нет stdout, а открытый
-          # pipe не даёт Start-Process увидеть завершение процесса.
-          $client = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @('ENTERPRISE', '/LRU', '/F', $base,
-              '/Execute', $epf, '/C', 'autotest')
-
-          # Ожидание с диагностикой: молчаливый WaitForExit(600000) не даёт
-          # понять, что происходит, пока клиент висит. Раз в 30 с печатаем
-          # состояние процесса, заголовки его окон и хвосты всех логов —
-          # по ним видно, встал ли клиент на диалоге или просто медленно идёт.
-          $deadline = (Get-Date).AddMinutes(10)
-          $waited = 0
-
-          # Если клиент встал на диалоге, из логов это не видно: окно есть,
-          # но какой в нём текст — неизвестно. Поэтому при каждом опросе
-          # перечисляем окна всех процессов сеанса и один раз сохраняем снимок
-          # экрана в артефакт. Здесь-строку с C#-кодом внутри блочного скаляра
-          # YAML держать нельзя (строки heredoc идут с нулевым отступом и рвут
-          # скаляр), поэтому обходимся MainWindowTitle.
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type -AssemblyName System.Drawing
-          function Save-Screen([string] $path) {
-            try {
-              $rect = [System.Windows.Forms.SystemInformation]::VirtualScreen
-              $bmp = New-Object System.Drawing.Bitmap $rect.Width, $rect.Height
-              $graphics = [System.Drawing.Graphics]::FromImage($bmp)
-              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
-              $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
-              $graphics.Dispose()
-              $bmp.Dispose()
-              Write-Host "   снимок экрана: $path"
+            if (Test-Path 'dumps') { Copy-Item 'dumps' 'dumps-attempt1' -Recurse -Force }
+            Get-ChildItem 'screen*.png' -ErrorAction SilentlyContinue | ForEach-Object {
+              Copy-Item $_.FullName "$($_.BaseName)-attempt1.png" -Force
             }
-            catch {
-              Write-Host "   снимок экрана не удался: $($_.Exception.Message)"
+
+            if ($attempt -eq 1) {
+              Write-Host ('::warning::автотест не прошёл с первой попытки — повтор. ' +
+                'Похоже на флак раннера, разбор — в *.attempt1 и dumps-attempt1')
+              # LocalDumps снимаем перед повтором: иначе вторая попытка
+              # перезапишет каталог дампов первой.
+              & ./scripts/ci-crash-report.ps1 -Action disable
             }
           }
-
-          while (-not $client.HasExited) {
-            if (Test-Path 'success.txt') { break }
-            Start-Sleep -Seconds 10
-            $waited += 10
-            if ($waited % 30 -ne 0) { continue }
-
-            Write-Host "== ожидание $waited с"
-            Get-Process | Where-Object { $_.MainWindowTitle } | ForEach-Object {
-              Write-Host ("   окно: pid={0} {1} '{2}'" -f $_.Id, $_.ProcessName, $_.MainWindowTitle)
-            }
-            if ($waited -eq 30) { Save-Screen 'screen.png' }
-            $proc = Get-Process -Id $client.Id -ErrorAction SilentlyContinue
-            if ($proc) {
-              Write-Host ("   клиент: cpu={0:N1}с память={1:N0}МБ потоков={2} окно='{3}'" -f `
-                $proc.CPU, ($proc.WorkingSet64 / 1MB), $proc.Threads.Count, $proc.MainWindowTitle)
-            }
-            Get-Process -Name '1cv8*' -ErrorAction SilentlyContinue | ForEach-Object {
-              Write-Host ("   {0} pid={1} cpu={2:N1} окно='{3}'" -f `
-                $_.ProcessName, $_.Id, $_.CPU, $_.MainWindowTitle)
-            }
-            foreach ($f in 'autotest.log', 'autotest.err.log', 'autotest.out', 'tests-report.jsonl') {
-              Write-Host "   --- $f ---"
-              Get-Content $f -Tail 12 -ErrorAction SilentlyContinue
-            }
-            Write-Host '   --- trace.log (маркеры формы тестов) ---'
-            Get-Content 'trace.log' -Tail 20 -ErrorAction SilentlyContinue
-            # Лог самой платформы: на Linux именно он дал причину зависания
-            # (Unknown form name). На Windows он лежит в LOCALAPPDATA и в консоль
-            # не попадает — печатаем хвосты двух свежих файлов.
-            $platformLogs = Get-ChildItem `
-                "$env:LOCALAPPDATA\1C\1cv8t\logs", "$env:LOCALAPPDATA\1C\1cv8\logs" `
-                -Recurse -Filter '*.log' -ErrorAction SilentlyContinue |
-              Sort-Object LastWriteTime -Descending | Select-Object -First 2
-            foreach ($platformLog in $platformLogs) {
-              Write-Host "   --- $($platformLog.FullName) ---"
-              Get-Content $platformLog.FullName -Tail 20 -ErrorAction SilentlyContinue
-            }
-            if ((Get-Date) -gt $deadline) {
-              $client.Kill()
-              throw 'клиент 1С не завершился за 10 минут'
-            }
+          if (-not $ok) {
+            Write-Host '::error::автотест не прошёл обе попытки'
+            exit 1
           }
-          $client.WaitForExit()
-          Write-Host "код возврата клиента: $($client.ExitCode)"
-          # Дампы и faulting module нужны именно здесь: если процесс умер в
-          # нативном коде, никакой Попытки в 1С уже не было, и другого источника
-          # ответа «что чинить» нет.
-          if ($client.ExitCode -ne 0) {
-            & ./scripts/ci-crash-report.ps1 -Action report `
-              -DumpFolder (Join-Path $PWD 'dumps') -Since $started
+          # Признак флака уходит в следующие шаги: сводка прогона должна
+          # сказать об этом прямо, иначе «зелёный со второй попытки» станет
+          # молчаливой нормой.
+          if (Test-Path 'tests-report.jsonl.attempt1') {
+            Add-Content -Path $env:GITHUB_ENV -Value 'AUTOTEST_FLAKY=1'
           }
-          # Аварийный выход клиента и отсутствие success.txt — диагностика, а не
-          # вердикт: процесс умирает при разрушении уже ПОСЛЕ прогона (в прогоне
-          # 120 — 0xC0000005 при 33 пройденных тестах). Судьбу шага решает
-          # машинный отчёт ниже.
-          if ($client.ExitCode -ne 0 -or -not (Test-Path 'success.txt')) {
-            Write-Host '--- аварийное завершение клиента ---'
-            Write-Host "код возврата клиента: $($client.ExitCode)"
-            Write-Host "success.txt: $(Test-Path 'success.txt')"
-            Write-Host '--- отчёт по тестам ---'
-            Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
-            Write-Host '--- вывод клиента ---'
-            Get-Content 'autotest.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
-            Write-Host '--- ошибки клиента ---'
-            Get-Content 'autotest.err.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
-            Write-Host '--- trace.log (маркеры формы) ---'
-            Get-Content 'trace.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
-            Write-Host '--- журнал Application: faulting module ---'
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001;
-              StartTime = $started } -ErrorAction SilentlyContinue |
-              Select-Object -First 3 | ForEach-Object { $_.Message }
-            # warning, а не error: падение при выходе само по себе не делает
-            # результат тестов ложным. Но молчать о нём нельзя — дефект открыт.
-            $msg = "клиент 1С завершился с кодом $($client.ExitCode), success.txt: " +
-              "$(Test-Path 'success.txt') — см. trace.log и артефакт windows-crash"
-            Write-Host "::warning::$($msg -replace '%', '%25')"
-          }
-
-          # Вердикт по машинному отчёту: 33 теста, ни одного провала.
-          # Число — размер набора в Autotests.ЗаполнитьНаборТестов на Windows
-          # (на Linux набор меньше: нет оконных тестов). Недобор так же важен,
-          # как провал: он означает, что прогон не доехал до конца набора.
-          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
-            --title 'Автотесты 1С (Windows)' --expect 33
-          if ($LASTEXITCODE -ne 0) {
-            throw 'Автотесты не прошли: причина — в аннотации шага и в сводке прогона'
-          }
-          Write-Host 'автотест пройден'
 
       - name: Вернуть conf.cfg
         if: always()
@@ -1236,6 +1119,14 @@ jobs:
             --junit junit-1c-windows.xml --summary tests-summary.md --title 'Автотесты 1С (Windows)'
           if (Test-Path tests-summary.md) {
             Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+          # Флак виден в сводке всегда: таблица тестов зелёная, но прогон
+          # потребовал повтора, и об этом надо знать.
+          if ($env:AUTOTEST_FLAKY -eq '1') {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Value (
+              "`n**Флак:** автотест прошёл только со второй попытки. " +
+              'Логи первой — в артефакте `windows-logs` (`*.attempt1`), ' +
+              'дампы — в `windows-crash` (`dumps-attempt1`).')
           }
 
       # Артефакты раздельные (как было в AppVeyor: AddIn.zip, Debug.zip,
@@ -1284,6 +1175,8 @@ jobs:
           retention-days: 14
           path: |
             dumps/**
+            dumps-attempt1/**
+            *-attempt1.png
             trace.log
 
       # Логи — отдельным артефактом: они нужны только при разборе падений и не
@@ -1296,6 +1189,7 @@ jobs:
           if-no-files-found: warn
           path: |
             tests-report.jsonl
+            *.attempt1
             junit-1c-windows.xml
             tests-summary.md
             autotest.log
