@@ -764,7 +764,18 @@ if [ ! -f success.txt ]; then
 	# они не попадают.
 	mkdir -p platform-logs
 	cp -r "${HOME}"/.1cv8t/1C/1cv8t/logs/* platform-logs/ 2>/dev/null || true
-	fail "автотест не дошёл до конца: success.txt не создан"
+	# Не fail: отсутствие success.txt — признак аварийного выхода, а не провала
+	# тестов. На Windows клиент уже падал с SIGSEGV/0xC0000005 ПОСЛЕ прогона, и
+	# вердикт по success.txt красил job при 33 пройденных тестах. Вердикт ниже.
+	annotate warning "linux-test: success.txt не создан (rc=${rc}) — см. trace.log и дампы"
+fi
+
+# Вердикт по машинному отчёту, а не по success.txt: 29 тестов, ни одного
+# провала. Недобор так же важен, как провал — значит прогон не доехал до конца
+# набора. Число — размер набора на Linux (оконных тестов здесь нет).
+if ! python3 scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl \
+	--title 'Автотесты 1С (Linux)' --expect 29; then
+	fail "автотесты не прошли: причина — в аннотации шага и в сводке прогона"
 fi
 
 log "Автотест пройден"

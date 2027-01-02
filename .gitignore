@@ -29,6 +29,7 @@ manifest.xml
 *.log
 *.epf
 /app_port.txt
+/dumps/
 /success.txt
 /tests-report.jsonl
 /tests-report.json
@@ -47,3 +48,6 @@ manifest.xml
 
 # Клонируется в CI (шаг «RE-flex»), в индексе не хранится
 /RE-flex
+
+# Байткод Python от scripts/*.py (ci-tests-report.py)
+__pycache__/

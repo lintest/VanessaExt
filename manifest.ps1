@@ -9,8 +9,20 @@ Param (
 if (-not $project) { $project = 'VanessaExt' }
 if (-not $version) {
     $version = (Get-Content (Join-Path $PSScriptRoot 'VERSION') -Raw).Trim()
-    while (($version -split '\.').Count -lt 4) { $version += '.0' }
 }
+
+# Дополняем до четырёх чисел независимо от источника: VERSION хранит базу из
+# трёх (1.4.0), номер сборки добавляет ci-version.sh. Если в VERSION останется
+# два числа (1.5), версия придёт сюда трёхкомпонентной, $v4 окажется пустым — и
+# version.h получит «#define VERSION_BUILD» без значения, на котором падает
+# компиляция AddInNative.rc. Заодно проверяем числовой формат: опечатка в VERSION
+# должна валить упаковку, а не превращаться в путь с мусором в манифесте.
+$parts = @($version -split '\.')
+if ($parts | Where-Object { $_ -notmatch '^\d+$' }) {
+    throw "версия должна состоять из чисел через точку, получено: '$version'"
+}
+while ($parts.Count -lt 4) { $parts += '0' }
+$version = $parts -join '.'
 
 $postfix = '_' + $version -replace '\.','-'
 $v1,$v2,$v3,$v4 = $version.split('.')

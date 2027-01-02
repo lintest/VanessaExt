@@ -197,6 +197,15 @@ else(UNIX)
 	target_compile_definitions(${TARGET} PRIVATE _WINDOWS
 			_SILENCE_CXX17_CODECVT_HEADER_DEPRECATION_WARNING)
 	target_compile_options(${TARGET} PRIVATE /utf-8)
+	# Отладочная информация в Release обязательна: клиент 1С падает с 0xC0000005
+	# (access violation) уже после прогона тестов, и без PDB стек из дампа не
+	# разобрать. /Zi — компилятор, /DEBUG — линкер; /OPT:REF,ICF возвращают
+	# линкеру поведение по умолчанию для Release (с /DEBUG он их выключает и dll
+	# заметно пухнет). PDB уезжает в артефакт Debug.zip вместе с dll в AddIn.zip.
+	set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /Zi")
+	set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Zi")
+	set(CMAKE_SHARED_LINKER_FLAGS_RELEASE
+		"${CMAKE_SHARED_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
 endif(UNIX)
 
 if(WITH_OPENCV)

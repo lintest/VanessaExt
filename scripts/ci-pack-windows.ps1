@@ -8,7 +8,8 @@
 #   1. забирает собранные Win32/Win64 dll из bin32/bin64;
 #   2. распаковывает Linux-артефакт и переименовывает все четыре библиотеки
 #      (плюс .debug) с постфиксом версии — так их ждёт manifest.xml;
-#   3. собирает AddIn.zip (4 библиотеки + manifest.xml) и Debug.zip (.debug);
+#   3. собирает AddIn.zip (4 библиотеки + manifest.xml) и Debug.zip (символы:
+#      .so.debug с Linux и pdb с Windows);
 #   4. укладывает AddIn.zip в макет внешней обработки Example/Templates/VanessaExt,
 #      а keywords.json — в макет Keywords, чтобы .epf собирался с компонентой внутри.
 #
@@ -36,7 +37,47 @@ function Assert-File($filePath, $what) {
 	}
 }
 
+# Сборка zip без зависимости от времени файлов: порядок записей — по имени,
+# отметка времени у всех записей одна. Compress-Archive кладёт в архив реальный
+# mtime каждого файла, поэтому один и тот же набор файлов давал разные байты от
+# сборки к сборке. Это ломает не эстетику, а контракт с потребителем: номер
+# версии у нас привязан к коммиту (scripts/ci-version.sh), перезапуск того же
+# коммита даёт тот же тег, action-gh-release заменяет в нём AddIn.zip — и хеш
+# SHA256, который хранит vanessa-automation (lib/packages.os, lib/packages.json),
+# перестаёт совпадать с файлом, хотя версия та же. С фиксированными mtime
+# пересборка того же коммита даёт побайтно тот же AddIn.zip, и хеш остаётся
+# верным.
+function New-ReproducibleZip($entries, $destination) {
+	Add-Type -AssemblyName System.IO.Compression
+	Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+	if (Test-Path $destination) { Remove-Item $destination -Force }
+	$stamp = New-Object System.DateTimeOffset(1980, 1, 1, 0, 0, 0, [System.TimeSpan]::Zero)
+	$stream = [System.IO.File]::Create($destination)
+	try {
+		$zip = New-Object System.IO.Compression.ZipArchive(
+			$stream, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+		try {
+			foreach ($file in ($entries | Sort-Object { [System.IO.Path]::GetFileName($_) })) {
+				$entry = $zip.CreateEntry(
+					[System.IO.Path]::GetFileName($file),
+					[System.IO.Compression.CompressionLevel]::Optimal)
+				$entry.LastWriteTime = $stamp
+				$target = $entry.Open()
+				try {
+					$bytes = [System.IO.File]::ReadAllBytes($file)
+					$target.Write($bytes, 0, $bytes.Length)
+				}
+				finally { $target.Dispose() }
+			}
+		}
+		finally { $zip.Dispose() }
+	}
+	finally { $stream.Dispose() }
+}
+
 # 1. Windows-библиотеки лежат в подкаталогах Release, а упаковщик ждёт их в корне.
+#    Символы (.pdb) остаются на месте — их забирает шаг сборки Debug.zip ниже.
 foreach ($arch in @('32', '64')) {
 	$source = Join-Path $path "bin$arch\Release\${project}Win$arch.dll"
 	Assert-File $source "собранный ${project}Win$arch.dll"
@@ -45,18 +86,54 @@ foreach ($arch in @('32', '64')) {
 
 # 2. Linux-артефакт. download-artifact с одним файлом кладёт его прямо в
 #    linux-addin\AddIn.zip, но структуру не гарантируем — ищем рекурсивно.
+#    Распаковываем в отдельный каталог и забираем оттуда ТОЛЬКО библиотеки:
+#    при распаковке в корень manifest.xml из Linux-архива затирает тот, что
+#    написал manifest.ps1, и в AddIn.zip уезжает манифест из Linux-джобы.
+#    Пока обе джобы считают версию одинаково, разницы не видно, но правка
+#    manifest.ps1 тогда молча не доезжает до Windows-артефакта.
 $linuxZip = Get-ChildItem -Path (Join-Path $path $linuxArtifactDir) -Filter 'AddIn.zip' -Recurse -ErrorAction SilentlyContinue |
 	Select-Object -First 1
 if (-not $linuxZip) {
 	throw "Не найден Linux-артефакт AddIn.zip в каталоге $linuxArtifactDir"
 }
 Write-Host "Linux-артефакт: $($linuxZip.FullName)"
-Expand-Archive -Force -Path $linuxZip.FullName -DestinationPath $path
+
+$linuxDir = Join-Path $path '.linux-addin'
+if (Test-Path $linuxDir) { Remove-Item $linuxDir -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $linuxDir | Out-Null
+# ZipFile, а не Expand-Archive: под Windows PowerShell 5.1 (а скрипт запускают
+# и локально через powershell.exe) Expand-Archive с -Force падает на перегрузке
+# ExtractToDirectory с тремя аргументами — она есть только в pwsh 7.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($linuxZip.FullName, $linuxDir)
+
+$linuxLibs = @(Get-ChildItem -Path $linuxDir -Filter '*.so*' -File -Recurse)
+if ($linuxLibs.Count -eq 0) {
+	throw "В Linux-артефакте нет библиотек *.so : $($linuxZip.FullName)"
+}
+foreach ($lib in $linuxLibs) {
+	Copy-Item -Path $lib.FullName -Destination (Join-Path $path $lib.Name) -Force
+	Write-Host "Linux-библиотека: $($lib.Name)"
+}
 
 $debugFiles = @(
 	"${project}Lin32${postfix}.so.debug",
 	"${project}Lin64${postfix}.so.debug"
 )
+
+# Windows-символы: pdb и индекс symbols-win<arch>.txt из артефактов
+# windows-bin-<arch> (шаг сборки кладёт их рядом с dll в bin<arch>\Release).
+# Имя pdb НЕ версионируется: отладчик ищет файл по имени из CodeView-записи
+# dll, и переименованный VanessaExtWin64_1-4-0-21.pdb он не найдёт. К какому
+# прогону относится pdb, видно по symbols-win<arch>.txt.
+$winDebugFiles = @()
+foreach ($arch in @('32', '64')) {
+	foreach ($name in @("${project}Win$arch.pdb", "symbols-win$arch.txt")) {
+		$file = Join-Path $path "bin$arch\Release\$name"
+		if (Test-Path $file) { $winDebugFiles += $file }
+		else { Write-Host "пропускаю (нет файла): $file" }
+	}
+}
 
 # Linux-библиотеки приходят из Linux-артефакта уже с суффиксом версии — так их
 # ждёт manifest.xml. Windows-библиотеки приходят без суффикса: добавляем его
@@ -91,6 +168,22 @@ foreach ($name in $debugFiles) {
 
 Assert-File (Join-Path $path 'manifest.xml') 'manifest.xml (его пишет manifest.ps1)'
 
+# Сверка манифеста с содержимым архива. Манифест и имена файлов считаются в двух
+# независимых местах — manifest.ps1 на Windows и heredoc в Linux-джобе, — и
+# расхождение между ними платформа не считает ошибкой: она просто не находит
+# библиотеку по пути из манифеста, компонента не подключается, и прогон
+# заканчивается «0 тестов» без причины в логе. Поэтому падаем здесь.
+[xml]$manifest = Get-Content (Join-Path $path 'manifest.xml') -Raw -Encoding UTF8
+$declared = @($manifest.bundle.component | ForEach-Object { $_.path })
+$missing = @($declared | Where-Object { $binaries -notcontains $_ })
+if ($missing.Count -gt 0) {
+	throw "manifest.xml ссылается на файлы, которых нет в AddIn.zip: $($missing -join ', ')"
+}
+$undeclared = @($binaries | Where-Object { $declared -notcontains $_ })
+if ($undeclared.Count -gt 0) {
+	Write-Host "внимание: библиотеки без записи в manifest.xml: $($undeclared -join ', ')"
+}
+
 # 3. Итоговые архивы.
 $addInZip = Join-Path $path 'AddIn.zip'
 if (Test-Path $addInZip) { Remove-Item $addInZip -Force }
@@ -100,18 +193,34 @@ foreach ($name in $binaries) {
 	$packed += (Join-Path $path $name)
 }
 $packed += (Join-Path $path 'manifest.xml')
-Compress-Archive -Path $packed -DestinationPath $addInZip -Force
+New-ReproducibleZip $packed $addInZip
 
 $debugPacked = @()
 foreach ($name in $debugFiles) {
 	$file = Join-Path $path $name
 	if (Test-Path $file) { $debugPacked += $file }
 }
+$debugPacked += $winDebugFiles
 if ($debugPacked.Count -gt 0) {
-	Compress-Archive -Path $debugPacked -DestinationPath (Join-Path $path 'Debug.zip') -Force
+	New-ReproducibleZip $debugPacked (Join-Path $path 'Debug.zip')
 }
 else {
-	Write-Host 'пропускаю Debug.zip: файлов .debug нет'
+	Write-Host 'пропускаю Debug.zip: символов нет ни для одной платформы'
+}
+
+# Хеш AddIn.zip печатается в сводку шага: vanessa-automation хранит SHA256 этого
+# файла в lib/packages.json (поле hash, вычисляется в lib/packages.os при
+# обновлении релиза). Здесь он нужен, чтобы закрепить значение без скачивания
+# файла вручную. Через .NET, а не Get-FileHash: у него нет внешних зависимостей
+# и он одинаково доступен в pwsh и в Windows PowerShell 5.1.
+$sha = New-Object System.Security.Cryptography.SHA256Managed
+$hashBytes = $sha.ComputeHash([System.IO.File]::ReadAllBytes($addInZip))
+$sha.Dispose()
+$addInHash = -join ($hashBytes | ForEach-Object { $_.ToString('X2') })
+Write-Host "AddIn.zip SHA256: $addInHash"
+if ($env:GITHUB_STEP_SUMMARY) {
+	Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8 `
+		-Value "AddIn.zip SHA256: ``$addInHash``"
 }
 
 # 4. Макеты внешней обработки: компонента и словарь ключевых слов едут внутрь .epf.

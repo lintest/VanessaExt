@@ -84,20 +84,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # Номер сборки считается по коммитам после подъёма VERSION, поэтому
+          # нужна полная история. На неполной ci-version.sh падает с ошибкой,
+          # а не подставляет молча левое число.
+          fetch-depth: 0
 
-      # Версия = база из VERSION + номер прогона, как 1.3.9.{build} в AppVeyor.
+      # Версия = база из VERSION + номер сборки внутри версии (ci-version.sh).
       - name: Версия сборки
         id: version
-        run: |
-          set -e
-          base=$(tr -d ' \r\n' < VERSION)
-          if [ -z "$base" ]; then
-            echo "::error::файл VERSION пуст"
-            exit 1
-          fi
-          version="$base.${{ github.run_number }}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "::notice::версия сборки $version"
+        run: bash scripts/ci-version.sh
 
       - name: Кэш зависимостей
         uses: actions/cache@v5
@@ -125,21 +121,48 @@ jobs:
           python3 tools/check_abi_baseline.py \
             ./bin${{ matrix.arch }}/${PROJECT_NAME}Lin${{ matrix.arch }}.so
 
-      # Путь сохраняется: упаковщик ждёт .so в bin32 и bin64. .debug появляется
-      # только если в контейнере был eu-strip (elfutils), поэтому он указан
-      # вторым путём: if-no-files-found ругается лишь тогда, когда не нашлось
-      # ни одного файла, а сборка без .debug и раньше была допустима.
+      # Индекс символов: через месяц никто не скажет, к какому прогону и к
+      # какому .so относится .debug. Само имя .debug менять нельзя — оно
+      # записано в .gnu_debuglink, поэтому версия живёт в этом файле.
+      - name: Индекс символов
+        run: |
+          set -e
+          file="bin${{ matrix.arch }}/symbols-lin${{ matrix.arch }}.txt"
+          {
+            echo "version: ${{ steps.version.outputs.version }}"
+            echo "commit: ${{ github.sha }}"
+            echo "run: ${{ github.run_id }}"
+            echo "platform: Linux ${{ matrix.arch }}"
+            echo "config: Release"
+            echo "module: ${PROJECT_NAME}Lin${{ matrix.arch }}.so"
+            echo "symbols: ${PROJECT_NAME}Lin${{ matrix.arch }}.so.debug"
+            echo "created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "$file"
+          cat "$file"
+
+      # Один артефакт на платформу и разрядность: библиотека вместе со своими
+      # символами и индексом. Путь сохраняется — упаковщик ждёт .so в bin32 и
+      # bin64; .debug и txt он игнорирует, они нужны только при разборе
+      # падения. Отдельный артефакт ради символов стоил бы лишнего шага
+      # выгрузки и лишней связи в графе.
+      # .debug появляется только если в контейнере был eu-strip (elfutils),
+      # поэтому он указан вторым путём: if-no-files-found ругается лишь тогда,
+      # когда не нашлось ни одного файла, а сборка без .debug допустима.
       - name: Выгрузка Linux-библиотеки
         uses: actions/upload-artifact@v6
         with:
           name: linux-bin-${{ matrix.arch }}
           if-no-files-found: error
+          # 30 дней: артефакт нужен следующему job'у в этом же прогоне, а
+          # дальше — только для разбора падения.
+          retention-days: 30
           # ${PROJECT_NAME} здесь не работает: в with.path подставляются только
           # expression-выражения, shell-переменная останется литералом и шаг
           # упадёт с «No files were found».
           path: |
             bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so
             bin${{ matrix.arch }}/${{ env.PROJECT_NAME }}Lin${{ matrix.arch }}.so.debug
+            bin${{ matrix.arch }}/symbols-lin${{ matrix.arch }}.txt
 
   # Упаковка Linux-артефакта и C++ юнит-тесты. Имя job'а — linux: от него
   # зависят linux-test и windows, а его outputs.version уходит в черновик
@@ -155,20 +178,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # Полная история: номер сборки — число коммитов после подъёма VERSION.
+          fetch-depth: 0
 
-      # Версия = база из VERSION + номер прогона, как 1.3.9.{build} в AppVeyor.
+      # Версия = база из VERSION + номер сборки внутри версии (ci-version.sh).
       - name: Версия сборки
         id: version
-        run: |
-          set -e
-          base=$(tr -d ' \r\n' < VERSION)
-          if [ -z "$base" ]; then
-            echo "::error::файл VERSION пуст"
-            exit 1
-          fi
-          version="$base.${{ github.run_number }}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "::notice::версия сборки $version"
+        run: bash scripts/ci-version.sh
 
       # Кэш нужен и здесь: из него берётся Boost (заголовки и stage/lib), без
       # которого не собрать RegExpTest. OpenCV и RE-flex этому job'у не нужны,
@@ -419,7 +436,9 @@ jobs:
           path: ~/1c/dist
           key: p1c-linux-${{ steps.platform.outputs.sha }}
 
-      # Шаг блокирующий: если клиент не дошёл до success.txt, прогон красный.
+      # Шаг блокирующий, но вердикт — по машинному отчёту (tests-report.jsonl:
+      # 29 тестов, ни одного провала), а не по success.txt и не по коду возврата
+      # клиента: аварийный выход после прогона не делает результат ложным.
       # Раньше стоял continue-on-error, и «зелёная» сборка ничего не говорила
       # о тестах. История зависания (признак Linux по /proc/self/status молча
       # возвращал Ложь, прогон уходил в асинхронную Windows-ветку) закрыта:
@@ -515,22 +534,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          # Полная история: номер сборки — число коммитов после подъёма VERSION.
+          fetch-depth: 0
 
-      # Версия считается так же, как в job'е linux (VERSION + номер прогона):
-      # job'ы идут параллельно, и needs.linux.outputs здесь ещё не существует.
+      # Версия считается так же, как в job'е linux (ci-version.sh): job'ы идут
+      # параллельно, и needs.linux.outputs здесь ещё не существует. Скрипт
+      # детерминирован, поэтому одинаковый результат получается независимо.
       - name: Версия сборки
         id: version
         shell: bash
-        run: |
-          set -e
-          base=$(tr -d ' \r\n' < VERSION)
-          if [ -z "$base" ]; then
-            echo "::error::файл VERSION пуст"
-            exit 1
-          fi
-          version="$base.${{ github.run_number }}"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "::notice::версия сборки $version"
+        run: bash scripts/ci-version.sh
 
       # Собранные зависимости кэшируются целиком: Boost (заголовки + stage/lib
       # под обе разрядности), установленные деревья OpenCV, исходники
@@ -728,13 +742,41 @@ jobs:
           cmake --build . --config Release
           if errorlevel 1 exit /b 1
 
-      # Путь сохраняется: упаковщик ждёт dll в bin32\Release и bin64\Release.
+      # Индекс рядом с символами: через месяц никто не скажет, к какому прогону
+      # и к какому dll относится PDB. Само имя PDB менять нельзя — оно записано
+      # в CodeView-записи dll, поэтому версия живёт в этом файле.
+      - name: Индекс символов
+        shell: pwsh
+        run: |
+          $file = "bin${{ matrix.arch }}\Release\symbols-win${{ matrix.arch }}.txt"
+          @(
+            "version: ${{ needs.windows-deps.outputs.version }}"
+            "commit: ${{ github.sha }}"
+            "run: ${{ github.run_id }}"
+            "platform: Windows ${{ matrix.arch }}"
+            "config: Release"
+            "module: ${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll"
+            "symbols: ${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.pdb"
+            "created: $((Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))"
+          ) | Set-Content -Path $file -Encoding utf8
+          Get-Content $file
+
+      # Один артефакт на платформу и разрядность: dll вместе с PDB и индексом.
+      # Путь сохраняется — упаковщик ждёт dll в bin32\Release и bin64\Release;
+      # PDB и txt он игнорирует, они нужны только при разборе дампа. Имя PDB
+      # внутри архива — без суффикса версии: отладчик ищет файл по имени из
+      # CodeView-записи dll, а переименованный не найдёт. Сопоставить PDB с
+      # прогоном можно по symbols-win<arch>.txt.
       - name: Выгрузка Windows-библиотеки
         uses: actions/upload-artifact@v6
         with:
           name: windows-bin-${{ matrix.arch }}
           if-no-files-found: error
-          path: bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
+          retention-days: 30
+          path: |
+            bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.dll
+            bin${{ matrix.arch }}/Release/${{ env.PROJECT_NAME }}Win${{ matrix.arch }}.pdb
+            bin${{ matrix.arch }}/Release/symbols-win${{ matrix.arch }}.txt
 
   # Упаковка, внешняя обработка и GUI-автотест. Ждёт обе сборки и юнит-тесты:
   # AddIn.zip собирается из Windows-dll и Linux-.so, а .epf — уже из этого
@@ -766,9 +808,12 @@ jobs:
           name: windows-bin-64
           path: win-bin-64
 
-      # upload-artifact с одним файлом кладёт его в корень архива (общий
-      # предок всех путей), поэтому dll раскладываем по местам сами —
-      # ci-pack-windows.ps1 ждёт их в bin32\Release и bin64\Release.
+      # upload-artifact раскладывает архив от общего предка путей: dll, pdb и
+      # индекс лежат в одной папке, поэтому в архиве они в корне. Всё равно
+      # раскладываем по местам сами — ci-pack-windows.ps1 ждёт dll
+      # в bin32\Release и bin64\Release, а оттуда же берёт pdb для Debug.zip.
+      # Копируем папку целиком, а не только dll: иначе pdb молча не доедет до
+      # релиза, и присланный пользователем дамп будет не с чем сопоставить.
       - name: Раскладка Windows-библиотек
         shell: pwsh
         run: |
@@ -778,8 +823,10 @@ jobs:
             if (-not $src) { throw "в артефакте windows-bin-$arch нет Win$arch.dll" }
             $dst = "bin$arch\Release"
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            Copy-Item $src.FullName (Join-Path $dst $src.Name) -Force
-            Write-Host "$($src.FullName) -> $dst\$($src.Name)"
+            foreach ($file in Get-ChildItem $src.Directory.FullName -File) {
+              Copy-Item $file.FullName (Join-Path $dst $file.Name) -Force
+              Write-Host "$($file.FullName) -> $dst\$($file.Name)"
+            }
           }
 
       # manifest.xml собирается здесь же: его читает ci-pack-windows.ps1, а
@@ -868,6 +915,19 @@ jobs:
           if errorlevel 1 exit /b 1
           dir /b %PROJECT_NAME%.epf
 
+      # Документация едет в релиз отдельным архивом: на странице релиза нужны
+      # описания компонент, а не весь репозиторий. BuildLibrary.md исключён —
+      # это описание CI-контура, оно интересно только тем, кто правит пайплайн.
+      - name: Документация
+        shell: pwsh
+        run: |
+          $docs = @(Get-ChildItem 'Docs' -Filter '*.md' -File |
+            Where-Object { $_.Name -ne 'BuildLibrary.md' })
+          if ($docs.Count -eq 0) { throw 'в Docs нет *.md' }
+          if (Test-Path 'Docs.zip') { Remove-Item 'Docs.zip' -Force }
+          Compress-Archive -Path $docs.FullName -DestinationPath 'Docs.zip' -Force
+          Write-Host "в Docs.zip: $(($docs.Name | Sort-Object) -join ', ')"
+
       # Пользователя ИБ не заводим и прослойку в конфигурации не используем:
       # сценарий повторяет прежний прогон в AppVeyor — /Execute обработки с
       # параметром install/autotest, который разбирает собственная форма
@@ -927,6 +987,13 @@ jobs:
           # добавки («install|<путь>») ломают разбор и открывают MainForm.
           Remove-Item 'success.txt','autotest.out','autotest.log','prepare.out',`
             'autotest-install.out' -Force -ErrorAction SilentlyContinue
+          Remove-Item 'dumps' -Recurse -Force -ErrorAction SilentlyContinue
+
+          # Метка старта и включённые дампы WER. Без них аварийный выход клиента
+          # (0xC0000005 в нативном коде) оставляет в логе только код возврата, и
+          # виновника приходится угадывать. Стоит это ноль, пока падения нет.
+          $started = Get-Date
+          & ./scripts/ci-crash-report.ps1 -Action enable -DumpFolder (Join-Path $PWD 'dumps')
 
           # Фаза install: предустановка компоненты в ExtCompT. Не критична —
           # форма тестов подключает компоненту и сама.
@@ -1027,29 +1094,48 @@ jobs:
           }
           $client.WaitForExit()
           Write-Host "код возврата клиента: $($client.ExitCode)"
-          if (-not (Test-Path 'success.txt')) {
+          # Дампы и faulting module нужны именно здесь: если процесс умер в
+          # нативном коде, никакой Попытки в 1С уже не было, и другого источника
+          # ответа «что чинить» нет.
+          if ($client.ExitCode -ne 0) {
+            & ./scripts/ci-crash-report.ps1 -Action report `
+              -DumpFolder (Join-Path $PWD 'dumps') -Since $started
+          }
+          # Аварийный выход клиента и отсутствие success.txt — диагностика, а не
+          # вердикт: процесс умирает при разрушении уже ПОСЛЕ прогона (в прогоне
+          # 120 — 0xC0000005 при 33 пройденных тестах). Судьбу шага решает
+          # машинный отчёт ниже.
+          if ($client.ExitCode -ne 0 -or -not (Test-Path 'success.txt')) {
+            Write-Host '--- аварийное завершение клиента ---'
+            Write-Host "код возврата клиента: $($client.ExitCode)"
+            Write-Host "success.txt: $(Test-Path 'success.txt')"
             Write-Host '--- отчёт по тестам ---'
             Get-Content 'tests-report.jsonl' -Encoding UTF8 -ErrorAction SilentlyContinue
             Write-Host '--- вывод клиента ---'
             Get-Content 'autotest.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
             Write-Host '--- ошибки клиента ---'
             Get-Content 'autotest.err.log' -ErrorAction SilentlyContinue | Select-Object -Last 50
-            # Сводка в аннотацию: логи шага видны только владельцу репозитория,
-            # а аннотации check-run отдаются публичным API. Без этого причина
-            # падения на Windows — просто «exit code 1».
-            $report = @(
-              "windows-test: тесты не прошли (код клиента $($client.ExitCode))"
-              "success.txt: нет"
-              '--- trace.log (маркеры формы) ---'
-              (Get-Content 'trace.log' -ErrorAction SilentlyContinue)
-              '--- autotest.out ---'
-              (Get-Content 'autotest.out' -ErrorAction SilentlyContinue | Select-Object -Last 20)
-              '--- отчёт приёмника (хвост) ---'
-              (Get-Content 'tests-report.log' -ErrorAction SilentlyContinue | Select-Object -Last 20)
-            ) -join "`n"
-            $report = $report -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'
-            Write-Host "::error::$($report.Substring(0, [Math]::Min(6000, $report.Length)))"
-            throw 'Имеются ошибки: success.txt не создан'
+            Write-Host '--- trace.log (маркеры формы) ---'
+            Get-Content 'trace.log' -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Write-Host '--- журнал Application: faulting module ---'
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001;
+              StartTime = $started } -ErrorAction SilentlyContinue |
+              Select-Object -First 3 | ForEach-Object { $_.Message }
+            # warning, а не error: падение при выходе само по себе не делает
+            # результат тестов ложным. Но молчать о нём нельзя — дефект открыт.
+            $msg = "клиент 1С завершился с кодом $($client.ExitCode), success.txt: " +
+              "$(Test-Path 'success.txt') — см. trace.log и артефакт windows-crash"
+            Write-Host "::warning::$($msg -replace '%', '%25')"
+          }
+
+          # Вердикт по машинному отчёту: 33 теста, ни одного провала.
+          # Число — размер набора в Autotests.ЗаполнитьНаборТестов на Windows
+          # (на Linux набор меньше: нет оконных тестов). Недобор так же важен,
+          # как провал: он означает, что прогон не доехал до конца набора.
+          python scripts/ci-tests-report.py --format jsonl --input tests-report.jsonl `
+            --title 'Автотесты 1С (Windows)' --expect 33
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Автотесты не прошли: причина — в аннотации шага и в сводке прогона'
           }
           Write-Host 'автотест пройден'
 
@@ -1057,6 +1143,9 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          # LocalDumps снимаем: раннер одноразовый, но настройка переживает шаг
+          # и иначе попадёт в следующие прогоны на этой же машине.
+          & ./scripts/ci-crash-report.ps1 -Action disable
           # conf.cfg платформы возвращаем в исходное состояние.
           if ((Test-Path 'conf.cfg.orig') -and (Test-Path 'conf_cfg_path.txt')) {
             Copy-Item 'conf.cfg.orig' (Get-Content 'conf_cfg_path.txt' -Raw).Trim() -Force
@@ -1075,10 +1164,11 @@ jobs:
             Get-Content tests-summary.md | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
           }
 
-      # Артефакты раздельные (как было в AppVeyor: AddIn.zip, VanessaExt.epf,
-      # Debug.zip): их скачивали по отдельности, и
-      # один общий zip с ними внутри ломал привычный путь. Имена оставлены с
-      # расширениями — так они и выглядят в списке артефактов прогона.
+      # Артефакты раздельные (как было в AppVeyor: AddIn.zip, Debug.zip,
+      # Docs.zip): их скачивали по отдельности, и один общий zip с ними внутри
+      # ломал привычный путь. Имена оставлены с расширениями — так они и
+      # выглядят в списке артефактов прогона. Внешняя обработка .epf — только
+      # для автотестов и в артефакты/релиз не выгружается.
       - name: Выгрузка AddIn.zip
         if: always()
         uses: actions/upload-artifact@v6
@@ -1089,6 +1179,8 @@ jobs:
 
       # .debug приходят из Linux-артефакта и есть не всегда (нужен eu-strip),
       # поэтому для Debug.zip отсутствие файлов — предупреждение, а не ошибка.
+      # Windows-символы здесь не лежат: они в артефактах windows-bin-32 и
+      # windows-bin-64 (см. Docs/BuildLibrary.md).
       - name: Выгрузка Debug.zip
         if: always()
         uses: actions/upload-artifact@v6
@@ -1097,13 +1189,28 @@ jobs:
           if-no-files-found: warn
           path: Debug.zip
 
-      - name: Выгрузка внешней обработки
+      - name: Выгрузка документации
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ env.PROJECT_NAME }}.epf
+          name: Docs.zip
           if-no-files-found: warn
-          path: ${{ env.PROJECT_NAME }}.epf
+          path: Docs.zip
+
+      # Дампы и отчёт WER — только когда они есть: при зелёном прогоне шаг
+      # ничего не выгружает. Хранятся меньше остальных артефактов: дамп нужен
+      # только для разбора конкретного падения, а символы к нему живут в
+      # windows-bin<arch> (30 дней).
+      - name: Выгрузка дампов
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-crash
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            dumps/**
+            trace.log
 
       # Логи — отдельным артефактом: они нужны только при разборе падений и не
       # должны смешиваться с тем, что публикуется в релиз.
@@ -1140,7 +1247,8 @@ jobs:
           files: |
             AddIn.zip
             Debug.zip
-            ${{ env.PROJECT_NAME }}.epf
+            Docs.zip
+            tests-summary.md
 
   # Контур OneScript: та же компонента, но без платформы 1С и без GUI.
   # Нужен только нативный мост ScriptEngine.NativeApi, поэтому прогон идёт

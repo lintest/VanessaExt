@@ -275,6 +275,13 @@ def main():
     parser.add_argument("--title", required=True, help="заголовок сводки")
     parser.add_argument("--junit", help="куда записать JUnit XML (для --format jsonl)")
     parser.add_argument("--summary", help="куда записать markdown-сводку")
+    # Вердикт. Задаётся ожидаемым числом тестов: шаг CI судит о результате по
+    # машинному отчёту, а не по success.txt и не по коду возврата клиента.
+    # Клиент 1С может умереть с 0xC0000005 уже ПОСЛЕ прогона (разрушение
+    # процесса при выходе), и корректный результат тестов при этом терялся бы.
+    # Без --expect скрипт, как и раньше, только показывает факт и возвращает 0.
+    parser.add_argument("--expect", type=int, default=None,
+                        help="ожидаемое число тестов; задаёт вердикт шага")
     args = parser.parse_args()
 
     tests, messages = [], []
@@ -286,6 +293,12 @@ def main():
             with open(args.summary, "w", encoding="utf-8") as handle:
                 handle.write("### %s\n\n_отчёт не найден: `%s`_\n" % (
                     args.title, args.input))
+        # Отчёта нет — тесты не выполнялись. Если вердикт запрошен, это провал:
+        # иначе шаг позеленеет на пустом месте.
+        if args.expect is not None:
+            print("::error::%s: отчёт не найден, ожидалось тестов %d" % (
+                args.title, args.expect))
+            return 1
         return 0
 
     if args.format in ("jsonl", "appveyor"):
@@ -300,10 +313,22 @@ def main():
         write_summary(tests, messages, args.summary, args.title)
         print("сводка: %s" % args.summary)
 
-    print("%s: тестов %d, провалено %d" % (
-        args.title,
-        len(tests),
-        sum(1 for test in tests if test["status"] == "failed")))
+    failed = sum(1 for test in tests if test["status"] == "failed")
+    print("%s: тестов %d, провалено %d" % (args.title, len(tests), failed))
+
+    if args.expect is None:
+        return 0
+
+    # Провал важнее недобора: он называет виновника, а не просто «мало тестов».
+    if failed:
+        names = ", ".join(test["name"] for test in tests if test["status"] == "failed")
+        print("::error::%s: провалено %d из %d (%s)" % (
+            args.title, failed, len(tests), names))
+        return 1
+    if len(tests) != args.expect:
+        print("::error::%s: тестов %d, ожидалось %d — набор выполнен не полностью" % (
+            args.title, len(tests), args.expect))
+        return 1
     return 0
 
 
