@@ -85,18 +85,19 @@ HWND MagnifierData::create()
 	ShowWindow(hWnd, SW_SHOWNOACTIVATE);
 	UpdateWindow(hWnd);
 
-	RECT rect;
-	GetClientRect(hWnd, &rect);
-	int cx = GetSystemMetrics(SM_CXDLGFRAME);
-	int cy = GetSystemMetrics(SM_CYDLGFRAME);
-	rect.left += cx;
-	rect.top += cy;
-	ww = rect.right - rect.left - cx;
-	hh = rect.bottom - rect.top - cy;
+	// Окно лупы — WS_POPUP без рамки (WM_NCCREATE снимает WS_CAPTION и
+	// WS_BORDER), поэтому его клиентская область совпадает с окном. Раньше
+	// дочерний магнификатор всё равно сдвигали на SM_CXDLGFRAME и уменьшали
+	// на два бортика: лупа показывала область (w-2*cx)/factor вместо
+	// w/factor, и снимок, масштабированный в factor раз, переставал
+	// совпадать с тем, что видно в лупе (совпадение 0.875 вместо ~1.0 в
+	// автотесте «Увеличение экрана»).
+	ww = w;
+	hh = h;
 	DWORD dwMagStyle = WS_CHILD | MS_SHOWMAGNIFIEDCURSOR | WS_VISIBLE;
-	HWND hMag = CreateWindow(WC_MAGNIFIER, NULL, dwMagStyle, rect.left, rect.top, ww, hh, hWnd, NULL, hModule, 0);
-	setRegion(hMag, form, 0, 0, ww, hh);
+	HWND hMag = CreateWindow(WC_MAGNIFIER, NULL, dwMagStyle, 0, 0, ww, hh, hWnd, NULL, hModule, 0);
 	if (!hMag) return NULL;
+	setRegion(hMag, form, 0, 0, ww, hh);
 
 	SetWindowLongPtr(hMag, GWLP_USERDATA, (LONG_PTR)this);
 
@@ -135,12 +136,25 @@ void Magnifier::Show(int x, int y, int w, int h, double z, int f)
 	HANDLE hThread = CreateThread(0, NULL, MagnifierThreadProc, (LPVOID)data, NULL, NULL);
 	if (hThread) CloseHandle(hThread);
 	else delete data;
+
+	// Окно создаётся в отдельном потоке. Без ожидания снимок экрана, сделанный
+	// сразу после ПоказатьУвеличение, может не застать лупу, и НайтиНаЭкране
+	// вернёт случайное совпадение.
+	for (int i = 0; i < 400 && !FindWindow(wsMagnifierName, NULL); ++i) ::Sleep(5);
 }
 
 void Magnifier::Hide()
 {
 	auto hWnd = FindWindow(wsMagnifierName, NULL);
-	if (hWnd) PostMessage(hWnd, WM_DESTROY, 0, 0);
+	if (!hWnd) return;
+
+	PostMessage(hWnd, WM_DESTROY, 0, 0);
+
+	// PostMessage асинхронный: поток лупы ещё должен выйти из цикла сообщений
+	// и вызвать MagUninitialize, а окно — исчезнуть с экрана. Пока Hide
+	// возвращал управление сразу, снимок экрана после СкрытьУвеличение ловил
+	// остатки лупы — отсюда флак автотеста «Увеличение экрана».
+	for (int i = 0; i < 400 && IsWindow(hWnd); ++i) ::Sleep(5);
 }
 
 #endif //_WINDOWS
