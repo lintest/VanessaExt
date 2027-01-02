@@ -198,7 +198,11 @@ int64_t ProcessManager::ProcessId()
 std::wstring ProcessManager::GetProcessList(bool only1c)
 {
 	std::wstring query;
-	query.append(L"SELECT ProcessId,CreationDate,CommandLine");
+	// ParentProcessId нужен сценариям, где запущенный процесс — только
+	// загрузчик, а окно создаёт его дочерний процесс: на Windows 11
+	// notepad.exe из System32 запускает Notepad.exe из Store-пакета,
+	// и поиск окон по PID загрузчика ничего не находит.
+	query.append(L"SELECT ProcessId,ParentProcessId,CreationDate,CommandLine");
 	query.append(L" FROM Win32_Process ");
 	if (only1c) query.append(L" WHERE Name LIKE '1cv8%'");
 	JSON json = ProcessEnumerator(query.c_str()).json();
