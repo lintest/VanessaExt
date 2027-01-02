@@ -1,4 +1,4 @@
-Param (
+﻿Param (
     [string]$project = $env:PROJECT_NAME,
     [string]$version = $env:BUILD_VERSION
 )

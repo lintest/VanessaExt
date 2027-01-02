@@ -39,6 +39,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # .ps1 обязаны лежать в UTF-8 с BOM: Windows PowerShell 5.1 читает файл без
+      # BOM как ANSI, и кириллица в комментариях ломает разбор. Именно так в
+      # прогоне 122 упал шаг «version.h» во всех windows-джобах: manifest.ps1
+      # оказался без BOM после правки. Проверка стоит первой и дешёвая — упасть
+      # за секунды лучше, чем после сборки зависимостей.
+      - name: BOM в .ps1
+        run: |
+          set -e
+          fail=0
+          for f in $(git ls-files '*.ps1'); do
+            if [ "$(head -c 3 "$f" | od -An -tx1 | tr -d ' \n')" != "efbbbf" ]; then
+              echo "::error file=$f::нет BOM — .ps1 должен быть в UTF-8 with BOM"
+              fail=1
+            fi
+          done
+          exit $fail
+
       # Зависимости внутри контейнера собираются из исходников (OpenCV 4.5.2
       # под две разрядности, Boost b2, RE-flex). Каталоги лежат в workspace,
       # который монтируется в контейнер, поэтому их можно кэшировать между
@@ -498,10 +515,13 @@ jobs:
           echo '' >> "$summary"
           # Маркеры пишутся в /tmp/ci-trace.log (абсолютный путь: у клиента свой
           # рабочий каталог, и путь рядом с обработкой не всегда известен).
-          for markers in /tmp/ci-trace.log trace.log; do
+          # ci-trace.log — копия в рабочем каталоге, её делает
+          # scripts/ci-linux-test.sh: upload-artifact собирает только файлы из
+          # workspace, поэтому /tmp в артефакт не попадает.
+          for markers in ci-trace.log /tmp/ci-trace.log trace.log; do
             if [ -s "$markers" ]; then
               {
-                echo "Последние маркеры `$markers`:"
+                echo "Последние маркеры $markers:"
                 echo '```'
                 tail -n 15 "$markers"
                 echo '```'
@@ -529,7 +549,7 @@ jobs:
             autotest.out
             prepare.out
             trace.log
-            /tmp/ci-trace.log
+            ci-trace.log
             install.log
             client-stacks.txt
             stack-brief.txt
