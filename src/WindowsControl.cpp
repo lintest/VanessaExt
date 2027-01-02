@@ -367,6 +367,9 @@ WindowsControl::WindowsControl() {
 	AddFunction(u"MoveWindowToDesktop", u"ПереместитьОкноНаРабочийСтол",
 		[&](VH window, VH number) { this->result = DesktopManager::MoveWindowToDesktopNumber(window, number); }
 	);
+	AddFunction(u"GetDesktopError", u"ПолучитьОшибкуРабочихСтолов",
+		[&]() { this->result = DesktopManager::GetLastDesktopError(); }
+	);
 	AddProcedure(u"ShowMagnifier", u"ПоказатьУвеличение",
 		[&](VH x, VH y, VH w, VH h, VH z, VH f) { Magnifier::Show(x, y, w, h, z, f); },
 		{ { 4, 2.0f }, { 5, (int64_t)0} }
