@@ -37,6 +37,34 @@ function Assert-File($filePath, $what) {
 	}
 }
 
+# Проверка готового архива: у каждой записи, кроме manifest.xml, имя должно
+# нести постфикс версии (VanessaExtWin64_1-4-0-22-g4f5211c.dll). Это не
+# косметика: платформа кэширует подключённую библиотеку по имени файла, и
+# библиотека без версии в имени (VanessaExtWin64.dll) при переходе между
+# сборками в одном сеансе/каталоге даёт коллизию — подгружается уже загруженная
+# старая копия, хотя манифест указывает на новую. Кроме того, имя без постфикса
+# не совпадёт с путём из manifest.xml, и компонента просто не подключится.
+# Поэтому проверяем не список на диске (его мы и так формируем сами), а именно
+# содержимое архива: имя записи в zip — это ровно то, что увидит платформа.
+function Assert-VersionedZipEntries($zipPath) {
+	Add-Type -AssemblyName System.IO.Compression.FileSystem
+	$bad = @()
+	$archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+	try {
+		foreach ($entry in $archive.Entries) {
+			if ($entry.FullName -eq 'manifest.xml') { continue }
+			if ($entry.FullName -notlike "*${postfix}*") { $bad += $entry.FullName }
+		}
+	}
+	finally {
+		$archive.Dispose()
+	}
+	if ($bad.Count -gt 0) {
+		throw ("в $([System.IO.Path]::GetFileName($zipPath)) есть записи без постфикса версии " +
+			"${postfix}: $($bad -join ', ')")
+	}
+}
+
 # Сборка zip без зависимости от времени файлов: порядок записей — по имени,
 # отметка времени у всех записей одна. Compress-Archive кладёт в архив реальный
 # mtime каждого файла, поэтому один и тот же набор файлов давал разные байты от
@@ -194,6 +222,7 @@ foreach ($name in $binaries) {
 }
 $packed += (Join-Path $path 'manifest.xml')
 New-ReproducibleZip $packed $addInZip
+Assert-VersionedZipEntries $addInZip
 
 $debugPacked = @()
 foreach ($name in $debugFiles) {
@@ -202,7 +231,22 @@ foreach ($name in $debugFiles) {
 }
 $debugPacked += $winDebugFiles
 if ($debugPacked.Count -gt 0) {
-	New-ReproducibleZip $debugPacked (Join-Path $path 'Debug.zip')
+	$debugZip = Join-Path $path 'Debug.zip'
+	New-ReproducibleZip $debugPacked $debugZip
+	# У символов правило мягче: pdb не версионируется намеренно (см. выше),
+	# а постфикс проверяем только у библиотек с символами — .so.debug.
+	Add-Type -AssemblyName System.IO.Compression.FileSystem
+	$archive = [System.IO.Compression.ZipFile]::OpenRead($debugZip)
+	try {
+		foreach ($entry in $archive.Entries) {
+			if ($entry.FullName -like '*.so.debug' -and $entry.FullName -notlike "*${postfix}*") {
+				throw "в Debug.zip символы без постфикса версии: $($entry.FullName)"
+			}
+		}
+	}
+	finally {
+		$archive.Dispose()
+	}
 }
 else {
 	Write-Host 'пропускаю Debug.zip: символов нет ни для одной платформы'

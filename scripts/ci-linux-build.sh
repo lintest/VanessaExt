@@ -186,7 +186,13 @@ echo "сборка ${BUILD_VERSION}"
 # бы "1.4.0.42" вместе с кавычками, а на Windows — 1.4.0.42. Набор макросов
 # держим одинаковым с manifest.ps1, иначе version.h зависит от того, какой job
 # собрал библиотеку.
-IFS='.' read -r V1 V2 V3 V4 <<< "${BUILD_VERSION}"
+#
+# Версия может прийти с суффиксом ссылки (1.4.0.22-g4f5211c, см.
+# scripts/ci-version.sh). Числа берём только из части до дефиса: VERSION_BUILD
+# обязан остаться числом (его читает AddInNative.rc), а суффикс живёт только в
+# VERSION_FULL. Ровно так же поступает manifest.ps1.
+NUMERIC="${BUILD_VERSION%%-*}"
+IFS='.' read -r V1 V2 V3 V4 <<< "${NUMERIC}"
 cat > version.h <<EOF
 #define VER_FILENAME VanessaExt
 #define VERSION_FULL ${BUILD_VERSION}

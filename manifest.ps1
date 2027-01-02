@@ -17,15 +17,29 @@ if (-not $version) {
 # version.h получит «#define VERSION_BUILD» без значения, на котором падает
 # компиляция AddInNative.rc. Заодно проверяем числовой формат: опечатка в VERSION
 # должна валить упаковку, а не превращаться в путь с мусором в манифесте.
-$parts = @($version -split '\.')
-if ($parts | Where-Object { $_ -notmatch '^\d+$' }) {
-    throw "версия должна состоять из чисел через точку, получено: '$version'"
+#
+# Версия может прийти с суффиксом ссылки (1.4.0.22-g4f5211c, см.
+# scripts/ci-version.sh). На число в макросах он влиять не должен: VERSION_BUILD
+# читает AddInNative.rc как четвёртое число ресурсной версии, и «22-g4f5211c»
+# там не компилируется. Поэтому числовая часть и суффикс разделяются: числа
+# идут в VERSION_MAJOR/MINOR/REVISION/BUILD, а суффикс — только в VERSION_FULL
+# (AddInNative::version() возвращает его как есть) и в имена файлов.
+$numeric = $version
+$suffix = ''
+if ($version -match '^(?<num>\d+(?:\.\d+){0,3})(?<sfx>-[0-9A-Za-z][0-9A-Za-z.-]*)?$') {
+    $numeric = $Matches['num']
+    if ($Matches['sfx']) { $suffix = $Matches['sfx'] }
+} else {
+    throw "версия должна состоять из чисел через точку и необязательного суффикса через дефис, получено: '$version'"
 }
+
+$parts = @($numeric -split '\.')
 while ($parts.Count -lt 4) { $parts += '0' }
-$version = $parts -join '.'
+$numeric = $parts -join '.'
+$version = $numeric + $suffix
 
 $postfix = '_' + $version -replace '\.','-'
-$v1,$v2,$v3,$v4 = $version.split('.')
+$v1,$v2,$v3,$v4 = $numeric.split('.')
 Set-Content 'version.h' "#define VER_FILENAME $project"
 Add-Content 'version.h' "#define VERSION_FULL $version"
 Add-Content 'version.h' "#define VERSION_MAJOR     $v1"

@@ -115,6 +115,12 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src \
             -e BUILD_VERSION="${{ steps.version.outputs.version }}" \
             ubuntu:18.04 bash -c "bash /src/scripts/ci-linux-build.sh ${{ matrix.arch }}"
+          # Контейнер работает от root, поэтому bin<arch> внутри workspace
+          # принадлежит root, а последующие шаги идут от пользователя раннера и
+          # падают на записи в этот каталог («bin32/symbols-lin32.txt: Permission
+          # denied»). Возвращаем владельца: права root нужны только на время
+          # компиляции внутри контейнера.
+          sudo chown -R "$(id -u):$(id -g)" "bin${{ matrix.arch }}"
 
       - name: Проверка ABI-базовой линии
         run: |
@@ -355,6 +361,21 @@ jobs:
           PY
           mv package/AddIn.zip AddIn.zip
           python3 -c "import zipfile;print('\n'.join(zipfile.ZipFile('AddIn.zip').namelist()))"
+
+          # Постфикс версии в именах внутри архива — не косметика: платформа
+          # кэширует подключённую библиотеку по имени файла, и библиотека без
+          # версии в имени при переходе между сборками даёт коллизию (грузится
+          # ранее загруженная копия). Сверяем именно содержимое архива, а не
+          # список файлов в package/: имя записи в zip — это то, что увидит
+          # платформа.
+          python3 - "$postfix" <<'PY'
+          import sys, zipfile
+          postfix = sys.argv[1]
+          bad = [n for n in zipfile.ZipFile('AddIn.zip').namelist()
+                 if n != 'manifest.xml' and postfix not in n]
+          if bad:
+              sys.exit('в AddIn.zip записи без постфикса версии ' + postfix + ': ' + ', '.join(bad))
+          PY
 
       # Проверка, что .so реально загружается и отдаёт объекты — без платформы
       # 1С и без GUI. GUI-автотест (job linux-test) на подключении компоненты
