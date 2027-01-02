@@ -76,6 +76,7 @@
 - <a href="#GoToDesktop">ПереключитьРабочийСтол (GoToDesktop)</a>
 - <a href="#GetWindowDesktop">ПолучитьРабочийСтолОкна (GetWindowDesktop)</a>
 - <a href="#MoveWindowToDesktop">ПереместитьОкноНаРабочийСтол (MoveWindowToDesktop)</a>
+- <a href="#GetDesktopError">ПолучитьОшибкуРабочихСтолов (GetDesktopError)</a>
 
 Автоматизация пользовательского интерфейса (только для Windows):
 - <a href="#GetElements">ПолучитьЭлементы (GetElements)</a>

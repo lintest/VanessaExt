@@ -30,6 +30,7 @@
 			<Form>RunTests</Form>
 			<Form>xUnitBDD</Form>
 			<Form>Autotests</Form>
+			<Form>Ladder</Form>
 			<Template>VanessaExt</Template>
 			<Template>JavaScript</Template>
 			<Template>Keywords</Template>
